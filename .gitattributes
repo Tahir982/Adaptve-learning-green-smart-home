@@ -1,0 +1,5 @@
+# Store datasets and trained model artifacts byte-for-byte.
+# -text disables line-ending conversion (core.autocrlf) and text
+# normalization, so these files are committed and checked out unchanged.
+ai_models/**/data/** -text
+ai_models/**/models/** -text

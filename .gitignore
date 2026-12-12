@@ -1,0 +1,70 @@
+# Adaptive Learning Green Smart Home - Git ignore rules
+#
+# Trained models (ai_models/*/models/*.pkl) and datasets
+# (ai_models/*/data/) are deliberately TRACKED. The largest file is
+# about 12 MB and the whole project (without venv) is about 47 MB, which
+# is within normal Git limits. The backend and tests need these files.
+
+# Virtual environments (recreate with: python -m venv venv)
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache and build files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test, coverage and tool caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local secrets and configuration (keep a safe .env.example if needed)
+.env
+.env.*
+!.env.example
+secrets/
+secrets.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Logs
+*.log
+logs/
+
+# Local databases (runtime data, recreated by the backend).
+# Matches database files only; ai_models/*/data/ CSV datasets stay tracked.
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# Editor and operating system files
+.idea/
+*.swp
+*~
+~$*
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files, scratch scripts and test outputs
+*.tmp
+*.bak
+/scratch/
+/tmp/
+/temp/
+test-results/
+test_output*

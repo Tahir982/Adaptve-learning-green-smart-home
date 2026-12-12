@@ -1,0 +1,19 @@
+﻿<!DOCTYPE html>
+<html>
+<body>
+<h2>Frontend Backend Connection Test</h2>
+<pre id="result">Testing...</pre>
+<script>
+fetch("http://127.0.0.1:8000/health")
+.then(response => response.json())
+.then(data => {
+    document.getElementById("result").textContent =
+        "CONNECTION SUCCESSFUL\n" + JSON.stringify(data, null, 2);
+})
+.catch(error => {
+    document.getElementById("result").textContent =
+        "CONNECTION FAILED\n" + error;
+});
+</script>
+</body>
+</html>

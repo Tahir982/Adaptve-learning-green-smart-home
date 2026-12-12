@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="An Adaptive Learning Green Smart Home: AI model demonstration dashboard.">
+    <title>Adaptive Learning Green Smart Home</title>
+    <link rel="icon" type="image/svg+xml" href="assets/img/logo.svg">
+    <!-- Self-contained: no external CSS, fonts or images are required. -->
+    <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+
+    <!-- Icon sprite (inline SVG, referenced with <use>) -->
+    <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+        <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+        <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c0-3.9 3.1-7 7-7s7 3.1 7 7"/></symbol>
+        <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.8 4.8 13.6h6.6l-1 7.6 8.2-10.8H12l1-7.6z"/></symbol>
+        <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8zM12 17v4"/></symbol>
+        <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.2 2.9 17.5A2 2 0 0 0 4.6 20.5h14.8a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/></symbol>
+        <symbol id="i-fan" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.8"/><path d="M12 10.2c-.7-3.6.5-6.7 3.1-6.7 2.5 0 3 2.8.9 4.8-1.2 1.1-2.6 1.6-4 1.9z"/><path d="M12 10.2c-.7-3.6.5-6.7 3.1-6.7 2.5 0 3 2.8.9 4.8-1.2 1.1-2.6 1.6-4 1.9z" transform="rotate(120 12 12)"/><path d="M12 10.2c-.7-3.6.5-6.7 3.1-6.7 2.5 0 3 2.8.9 4.8-1.2 1.1-2.6 1.6-4 1.9z" transform="rotate(240 12 12)"/></symbol>
+        <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9.5 18h5M10.5 21h3M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.1v.1h5v-.1c0-.8.4-1.6 1.1-2.1A6 6 0 0 0 12 3z"/></symbol>
+        <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.2 2.7 2.7L16.2 9.4"/></symbol>
+        <symbol id="i-error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></symbol>
+        <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/></symbol>
+        <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
+        <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7" ry="2.8"/><path d="M5 5.5v13c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-13M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/></symbol>
+        <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9.5 6V3.5M14.5 6V3.5M9.5 20.5V18M14.5 20.5V18M6 9.5H3.5M6 14.5H3.5M20.5 9.5H18M20.5 14.5H18"/></symbol>
+        <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></symbol>
+        <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="7" rx="2"/><rect x="3.5" y="13" width="17" height="7" rx="2"/><path d="M7.5 7.5h.01M7.5 16.5h.01"/></symbol>
+        <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9.5 3.5h5M10.5 3.5v5.2L5 18.3A1.5 1.5 0 0 0 6.3 20.5h11.4a1.5 1.5 0 0 0 1.3-2.2l-5.5-9.6V3.5"/><path d="M7.6 14.5h8.8"/></symbol>
+    </svg>
+
+    <div class="app">
+
+        <!-- ============ SIDEBAR ============ -->
+        <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+            <div class="brand">
+                <img class="brand-logo" src="assets/img/logo.svg" alt="" width="36" height="36">
+                <div class="brand-text">
+                    <span class="brand-name">GreenSmart Home</span>
+                    <span class="brand-sub">Adaptive Learning FYP</span>
+                </div>
+                <button class="icon-button sidebar-close" type="button" id="sidebarClose" aria-label="Close navigation">
+                    <svg class="icon"><use href="#i-close"/></svg>
+                </button>
+            </div>
+
+            <nav class="nav" aria-label="Dashboard sections">
+                <span class="nav-label">Workspace</span>
+                <a href="#main" class="nav-item is-active" aria-current="page">
+                    <svg class="icon"><use href="#i-overview"/></svg>
+                    <span>Overview</span>
+                </a>
+
+                <span class="nav-label">Modules</span>
+                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Occupancy">
+                    <svg class="icon"><use href="#i-person"/></svg>
+                    <span>Occupancy</span>
+                    <span class="nav-badge">In development</span>
+                </button>
+                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Energy Analytics">
+                    <svg class="icon"><use href="#i-bolt"/></svg>
+                    <span>Energy Analytics</span>
+                    <span class="nav-badge">In development</span>
+                </button>
+                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Appliances">
+                    <svg class="icon"><use href="#i-plug"/></svg>
+                    <span>Appliances</span>
+                    <span class="nav-badge">In development</span>
+                </button>
+                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Anomaly Alerts">
+                    <svg class="icon"><use href="#i-alert"/></svg>
+                    <span>Anomaly Alerts</span>
+                    <span class="nav-badge">In development</span>
+                </button>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="mode-card">
+                    <div class="mode-card-title">
+                        <svg class="icon"><use href="#i-flask"/></svg>
+                        Demonstration mode
+                    </div>
+                    <p>Fixed dataset inputs are sent to the trained models. No sensors or appliances are connected.</p>
+                </div>
+                <span class="version">Project prototype v1.0</span>
+            </div>
+        </aside>
+        <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+
+        <!-- ============ MAIN ============ -->
+        <div class="main">
+
+            <header class="topbar">
+                <button class="icon-button menu-button" type="button" id="menuButton"
+                    aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
+                    <svg class="icon"><use href="#i-menu"/></svg>
+                </button>
+
+                <div class="topbar-title">
+                    <span class="breadcrumb">Dashboard</span>
+                    <h1>Overview</h1>
+                </div>
+
+                <div class="topbar-meta">
+                    <span class="api-status" id="apiStatus" data-state="checking" role="status">
+                        <span class="api-dot" aria-hidden="true"></span>
+                        <span class="api-text">Checking API</span>
+                    </span>
+                    <span class="date-chip" id="currentDate">&nbsp;</span>
+                </div>
+            </header>
+
+            <main class="content" id="main" tabindex="-1">
+
+                <!-- Introduction -->
+                <section class="card hero" aria-labelledby="heroTitle">
+                    <div class="hero-body">
+                        <span class="chip chip--demo">
+                            <svg class="icon"><use href="#i-flask"/></svg>
+                            Demonstration mode
+                        </span>
+                        <h2 id="heroTitle">AI-assisted home intelligence</h2>
+                        <p class="hero-text">
+                            Three trained models for occupancy prediction, 10-minute energy
+                            forecasting and appliance anomaly detection, served by the
+                            local FastAPI backend. Each demonstration sends a fixed input to
+                            the real API and shows the model's actual response.
+                        </p>
+                        <div class="hero-actions">
+                            <button type="button" class="btn btn--primary" id="runAllButton" data-label="Run all demonstrations">
+                                <svg class="icon"><use href="#i-play"/></svg>
+                                <span class="btn-label">Run all demonstrations</span>
+                            </button>
+                        </div>
+                        <ul class="hero-facts">
+                            <li><svg class="icon"><use href="#i-database"/></svg>Fixed dataset inputs</li>
+                            <li><svg class="icon"><use href="#i-server"/></svg>Real API responses</li>
+                            <li><svg class="icon"><use href="#i-lock"/></svg>No live sensors connected</li>
+                        </ul>
+                    </div>
+                    <div class="hero-art">
+                        <img src="assets/img/smart-home-illustration.svg" alt="" width="400" height="260">
+                    </div>
+                </section>
+
+                <div class="grid grid--models">
+
+                    <!-- Occupancy -->
+                    <section class="card module" id="occupancyCard" data-state="idle" aria-labelledby="occupancyTitle">
+                        <header class="module-header">
+                            <span class="module-icon module-icon--blue"><svg class="icon"><use href="#i-person"/></svg></span>
+                            <div>
+                                <h3 id="occupancyTitle">Occupancy Monitoring</h3>
+                                <p>Random Forest &middot; UCI Occupancy dataset</p>
+                            </div>
+                            <span class="chip chip--muted">Dataset input</span>
+                        </header>
+
+                        <div class="occupancy-body">
+                            <div class="gauge" aria-hidden="true">
+                                <svg viewBox="0 0 120 120" class="gauge-svg">
+                                    <circle class="gauge-track" cx="60" cy="60" r="50"/>
+                                    <circle class="gauge-fill" id="occupancyGaugeFill" cx="60" cy="60" r="50"/>
+                                    <line class="gauge-threshold" id="occupancyThresholdMark" x1="102" y1="60" x2="117" y2="60"/>
+                                </svg>
+                                <div class="gauge-center">
+                                    <span class="gauge-value" id="occupancyProbability">&ndash;</span>
+                                    <span class="gauge-label">occupied<br>probability</span>
+                                </div>
+                            </div>
+
+                            <div class="occupancy-result">
+                                <span class="status-pill" id="occupancyValue" data-status="idle">Not run</span>
+                                <dl class="facts">
+                                    <div><dt>Decision threshold</dt><dd id="occupancyThreshold">&ndash;</dd></div>
+                                    <div><dt>Margin to threshold</dt><dd id="occupancyMargin">&ndash;</dd></div>
+                                </dl>
+                            </div>
+                        </div>
+
+                        <div class="input-block">
+                            <span class="input-block-title">Model input</span>
+                            <dl class="input-grid" id="occupancyInputs"></dl>
+                            <p class="note">
+                                Row 1 of UCI <code>datatest2.txt</code> (office room, February 2015).
+                                Not a reading from this home.
+                            </p>
+                        </div>
+
+                        <div class="alert" id="occupancyError" role="alert" hidden></div>
+
+                        <footer class="module-footer">
+                            <span class="updated" id="occupancyUpdated">
+                                <svg class="icon"><use href="#i-clock"/></svg>Not run yet
+                            </span>
+                            <button type="button" class="btn btn--secondary" id="occupancyDemoButton" data-label="Run prediction">
+                                <svg class="icon"><use href="#i-play"/></svg>
+                                <span class="btn-label">Run prediction</span>
+                            </button>
+                        </footer>
+                    </section>
+
+                    <!-- Energy -->
+                    <section class="card module" id="energyCard" data-state="idle" aria-labelledby="energyTitle">
+                        <header class="module-header">
+                            <span class="module-icon module-icon--amber"><svg class="icon"><use href="#i-bolt"/></svg></span>
+                            <div>
+                                <h3 id="energyTitle">Energy Forecasting</h3>
+                                <p>HistGradientBoosting &middot; UCI Appliances Energy (whole house)</p>
+                            </div>
+                            <span class="chip chip--accent">Forecast</span>
+                        </header>
+
+                        <div class="energy-summary">
+                            <div class="energy-figure">
+                                <span class="energy-caption">Forecast for the next <span id="energyHorizon">10</span> minutes</span>
+                                <span class="energy-value"><span id="energyValue">&ndash;</span><span class="unit">Wh</span></span>
+                            </div>
+                            <dl class="facts facts--row">
+                                <div><dt>Forecast interval</dt><dd id="energyTarget">&ndash;</dd></div>
+                                <div><dt>Model</dt><dd id="energyModel">&ndash;</dd></div>
+                            </dl>
+                        </div>
+
+                        <figure class="chart">
+                            <div class="chart-canvas" id="energyChart"></div>
+                            <figcaption class="chart-legend">
+                                <span class="legend-item"><span class="legend-swatch legend-swatch--input"></span>Model input (dataset history)</span>
+                                <span class="legend-item"><span class="legend-swatch legend-swatch--forecast"></span>Model forecast</span>
+                            </figcaption>
+                        </figure>
+
+                        <p class="note">
+                            Whole-house consumption from the UCI dataset (2016), not this home's Fan or
+                            LED consumption. Values at &minus;50 and &minus;40 minutes are not model inputs.
+                        </p>
+
+                        <div class="alert" id="energyError" role="alert" hidden></div>
+
+                        <footer class="module-footer">
+                            <span class="updated" id="energyUpdated">
+                                <svg class="icon"><use href="#i-clock"/></svg>Not run yet
+                            </span>
+                            <button type="button" class="btn btn--secondary" id="energyDemoButton" data-label="Run forecast">
+                                <svg class="icon"><use href="#i-play"/></svg>
+                                <span class="btn-label">Run forecast</span>
+                            </button>
+                        </footer>
+                    </section>
+                </div>
+
+                <!-- Appliances and anomaly detection -->
+                <section class="card module" id="applianceCard" data-state="idle" aria-labelledby="applianceTitle">
+                    <header class="module-header">
+                        <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-plug"/></svg></span>
+                        <div>
+                            <h3 id="applianceTitle">Appliance Monitoring &amp; Anomaly Detection</h3>
+                            <p>Isolation Forest per appliance &middot; synthetic training data</p>
+                        </div>
+                        <span class="chip chip--muted">Demo inputs</span>
+                    </header>
+
+                    <div class="banner">
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <p>
+                            No appliances are physically connected. The readings below are fixed
+                            demonstration inputs scored by the anomaly models. Results are not
+                            real detected faults.
+                        </p>
+                    </div>
+
+                    <div class="appliance-grid">
+                        <article class="appliance" id="fanTile" data-status="idle">
+                            <div class="appliance-head">
+                                <span class="appliance-icon appliance-icon--fan"><svg class="icon"><use href="#i-fan"/></svg></span>
+                                <div>
+                                    <h4>Electric Fan</h4>
+                                    <span class="appliance-sub" id="fanPower">Demo reading: 85 W &middot; commanded ON</span>
+                                </div>
+                                <span class="status-pill" id="fanStatus" data-status="idle">Not run</span>
+                            </div>
+                            <div class="score">
+                                <div class="score-labels">
+                                    <span>Anomaly score</span>
+                                    <span id="fanScore">&ndash;</span>
+                                </div>
+                                <div class="score-track" aria-hidden="true">
+                                    <span class="score-fill" id="fanScoreFill"></span>
+                                    <span class="score-threshold" id="fanThresholdMark"></span>
+                                </div>
+                                <div class="score-scale" aria-hidden="true"><span>More normal</span><span>More unusual</span></div>
+                            </div>
+                            <p class="appliance-ref">Normal level in the synthetic training data: about 45 W</p>
+                        </article>
+
+                        <article class="appliance" id="ledTile" data-status="idle">
+                            <div class="appliance-head">
+                                <span class="appliance-icon appliance-icon--led"><svg class="icon"><use href="#i-bulb"/></svg></span>
+                                <div>
+                                    <h4>LED Light</h4>
+                                    <span class="appliance-sub" id="ledPower">Demo reading: 15 W &middot; commanded ON</span>
+                                </div>
+                                <span class="status-pill" id="ledStatus" data-status="idle">Not run</span>
+                            </div>
+                            <div class="score">
+                                <div class="score-labels">
+                                    <span>Anomaly score</span>
+                                    <span id="ledScore">&ndash;</span>
+                                </div>
+                                <div class="score-track" aria-hidden="true">
+                                    <span class="score-fill" id="ledScoreFill"></span>
+                                    <span class="score-threshold" id="ledThresholdMark"></span>
+                                </div>
+                                <div class="score-scale" aria-hidden="true"><span>More normal</span><span>More unusual</span></div>
+                            </div>
+                            <p class="appliance-ref">Normal level in the synthetic training data: about 12 W</p>
+                        </article>
+                    </div>
+
+                    <div class="alert" id="anomalyError" role="alert" hidden></div>
+
+                    <footer class="module-footer">
+                        <span class="updated" id="anomalyUpdated">
+                            <svg class="icon"><use href="#i-clock"/></svg>Not run yet
+                        </span>
+                        <span class="summary" id="anomalyValue">&ndash; of 2 demo readings flagged</span>
+                        <button type="button" class="btn btn--secondary" id="anomalyDemoButton" data-label="Run anomaly demo">
+                            <svg class="icon"><use href="#i-play"/></svg>
+                            <span class="btn-label">Run anomaly demo</span>
+                        </button>
+                    </footer>
+                </section>
+
+                <!-- Scope -->
+                <section class="card scope" aria-labelledby="scopeTitle">
+                    <header class="module-header">
+                        <span class="module-icon module-icon--slate"><svg class="icon"><use href="#i-chip"/></svg></span>
+                        <div>
+                            <h3 id="scopeTitle">System scope</h3>
+                            <p>What this prototype does today, and what is planned</p>
+                        </div>
+                    </header>
+                    <div class="scope-grid">
+                        <div>
+                            <h4 class="scope-heading scope-heading--done">
+                                <svg class="icon"><use href="#i-check"/></svg>Implemented
+                            </h4>
+                            <ul class="scope-list">
+                                <li>Three trained models served by a FastAPI backend</li>
+                                <li>Validated API inputs (invalid and inconsistent values rejected)</li>
+                                <li>Dashboard demonstrations using real API calls</li>
+                                <li>Anomaly demo isolated from the live anomaly history</li>
+                            </ul>
+                        </div>
+                        <div>
+                            <h4 class="scope-heading scope-heading--planned">
+                                <svg class="icon"><use href="#i-clock"/></svg>Not yet implemented
+                            </h4>
+                            <ul class="scope-list">
+                                <li>ESP32 hardware, sensors and power measurement</li>
+                                <li>Live readings and appliance control</li>
+                                <li>Adaptive or online learning</li>
+                                <li>Historical energy and anomaly charts</li>
+                            </ul>
+                        </div>
+                    </div>
+                </section>
+
+            </main>
+
+            <footer class="footer">
+                <span>An Adaptive Learning Green Smart Home &middot; Final Year Project</span>
+                <span>Prototype v1.0 &middot; Backend <code>127.0.0.1:8000</code></span>
+            </footer>
+        </div>
+    </div>
+
+    <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="false"></div>
+
+    <script src="js/app.js"></script>
+</body>
+
+</html>

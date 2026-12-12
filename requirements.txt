@@ -1,0 +1,32 @@
+# Adaptive Learning Green Smart Home - pinned Python dependencies
+#
+# Versions are taken from the working project environment (venv),
+# Python 3.13.17 on Windows, on which all 262 automated tests pass.
+# Only packages the project imports directly are listed; pip installs
+# their own dependencies automatically.
+#
+# Install:  python -m pip install -r requirements.txt
+
+# --- Backend API ---------------------------------------------------
+fastapi==0.168.0
+starlette==1.10.0      # FastAPI's web layer; pinned because tests rely on its TestClient
+pydantic==2.14.4       # request validation (backend/main.py)
+uvicorn==0.56.0        # ASGI server used to run the backend
+
+# --- Trained models (loading and prediction) -------------------------
+# The .pkl model files were saved with scikit-learn. Keep this exact
+# version: a different version may fail to load them or give
+# different predictions.
+scikit-learn==1.9.1
+joblib==1.6.0
+numpy==2.5.5
+pandas==3.1.1
+
+# --- Model development scripts (ai_models/*/src) --------------------
+scipy==1.18.1          # energy 07_feature_drift.py (also required by scikit-learn)
+matplotlib==3.11.2     # plotting scripts
+seaborn==0.13.2        # occupancy 02_feature_analysis.py
+
+# --- Automated tests -------------------------------------------------
+pytest==9.2.0
+httpx==0.29.0          # required by FastAPI's TestClient

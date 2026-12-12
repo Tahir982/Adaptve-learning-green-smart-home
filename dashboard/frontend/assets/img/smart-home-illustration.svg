@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" fill="none">
+  <!-- Decorative illustration: green smart home (solar roof, LED light, fan). -->
+  <circle cx="208" cy="132" r="120" fill="#E6F4F1"/>
+  <circle cx="208" cy="132" r="88" fill="#D5EDE8" opacity="0.55"/>
+
+  <!-- Ground and planting -->
+  <path d="M46 222h318" stroke="#CBD5E1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="100" cy="213" r="10" fill="#A7E3CF"/>
+  <circle cx="86" cy="217" r="6.5" fill="#7DD3B8"/>
+  <circle cx="314" cy="214" r="8" fill="#A7E3CF"/>
+
+  <!-- House -->
+  <path d="M112 121 205 56l93 65z" fill="#F1F5F9"/>
+  <rect x="120" y="118" width="170" height="104" rx="6" fill="#FFFFFF" stroke="#1E293B" stroke-width="2.5"/>
+  <path d="M106 125 205 52l99 73" stroke="#1E293B" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Solar panel on roof -->
+  <g transform="rotate(34.5 247 79)">
+    <rect x="224" y="72" width="46" height="14" rx="2" fill="#0F766E"/>
+    <path d="M235.5 72v14M247 72v14M258.5 72v14M224 79h46" stroke="#5EEAD4" stroke-width="0.9" opacity="0.8"/>
+  </g>
+
+  <!-- Left window: LED light -->
+  <rect x="140" y="138" width="46" height="40" rx="4" fill="#F0FDF8" stroke="#1E293B" stroke-width="2"/>
+  <circle cx="163" cy="158" r="10" fill="#FCD34D" opacity="0.45"/>
+  <path d="M163 139v9" stroke="#1E293B" stroke-width="1.5"/>
+  <path d="M155 153h16l-3-5h-10z" fill="#1E293B"/>
+  <circle cx="163" cy="156" r="2.6" fill="#F59E0B"/>
+
+  <!-- Right window: fan -->
+  <rect x="224" y="138" width="46" height="40" rx="4" fill="#F0FDF8" stroke="#1E293B" stroke-width="2"/>
+  <g fill="#0F766E">
+    <ellipse cx="247" cy="150.5" rx="3.4" ry="7.5"/>
+    <ellipse cx="247" cy="150.5" rx="3.4" ry="7.5" transform="rotate(120 247 158)"/>
+    <ellipse cx="247" cy="150.5" rx="3.4" ry="7.5" transform="rotate(240 247 158)"/>
+  </g>
+  <circle cx="247" cy="158" r="2.6" fill="#1E293B"/>
+
+  <!-- Door -->
+  <rect x="193" y="178" width="24" height="44" rx="3" fill="#334155"/>
+  <circle cx="211.5" cy="201" r="1.7" fill="#FFFFFF"/>
+
+  <!-- Leaf badge -->
+  <path d="M112 90c14 4 24 12 31 24" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"/>
+  <circle cx="92" cy="80" r="22" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <path d="M83 89c0-11 7-18 19-18 0 12-7 19-19 18z" fill="#10B981"/>
+  <path d="M84 88l11-11" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>
+
+  <!-- Energy badge -->
+  <path d="M311 104c-9 6-16 12-21 20" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"/>
+  <circle cx="330" cy="92" r="21" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <path d="M333 79l-10 14h7l-2 11 10-15h-7z" fill="#F59E0B"/>
+
+  <!-- AI model badge -->
+  <rect x="300" y="152" width="70" height="36" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+  <rect x="312" y="161" width="18" height="18" rx="3.5" stroke="#0F766E" stroke-width="2"/>
+  <path d="M317 161v-3M325 161v-3M317 182v-3M325 182v-3M312 166h-3M312 174h-3M333 166h-3M333 174h-3" stroke="#0F766E" stroke-width="1.6" stroke-linecap="round"/>
+  <rect x="318" y="167" width="6" height="6" rx="1" fill="#0F766E"/>
+  <path d="M340 165h20M340 175h13" stroke="#CBD5E1" stroke-width="3" stroke-linecap="round"/>
+</svg>
