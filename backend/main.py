@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from backend.config import APP_VERSION, load_settings
+from backend.database import initialize_database
 from backend.logging_config import setup_logging
 from backend.services.anomaly_service import AnomalyDetectionService
 from backend.services.occupancy_service import (
@@ -29,16 +30,31 @@ logger = logging.getLogger("backend.main")
 
 logger.info(
     "Configuration loaded: environment=%s, log level=%s, log file=%s, "
-    "CORS origins=%s",
+    "CORS origins=%s, database=%s",
     settings.environment,
     settings.log_level,
     settings.log_path if settings.log_to_file else "disabled",
-    ", ".join(settings.cors_origins)
+    ", ".join(settings.cors_origins),
+    settings.db_path
 )
 
 
 @asynccontextmanager
 async def lifespan(app):
+    # The database is created or upgraded once, at startup. If that
+    # fails the backend does not start. No connection is kept open: each
+    # unit of work opens and closes its own (backend/database.py), so
+    # nothing needs closing at shutdown.
+    try:
+        initialize_database(settings.db_path)
+    except Exception:
+        logger.critical(
+            "Database initialization failed (%s); the backend cannot "
+            "start.",
+            settings.db_path,
+            exc_info=True
+        )
+        raise
     logger.info(
         "Backend started: %s %s (%s).",
         settings.app_name, APP_VERSION, settings.environment

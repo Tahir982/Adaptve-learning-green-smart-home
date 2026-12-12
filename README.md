@@ -22,7 +22,11 @@ dashboard:
   inputs** taken from the datasets, or chosen for the anomaly demo.
 - An anomaly demo endpoint that scores readings without touching the live
   anomaly history.
-- 331 automated tests (pytest).
+- A SQLite database foundation: schema for devices, readings, predictions,
+  anomaly events, energy and system events, created at startup (see
+  [Database](#database)). **It is storage infrastructure only: nothing
+  writes data to it yet.**
+- 492 automated tests (pytest).
 
 **Not implemented:**
 
@@ -31,6 +35,9 @@ dashboard:
   empty.
 - **Live sensor data.** The dashboard demonstrations use fixed inputs, not
   live readings.
+- **Telemetry ingestion and history.** There is no endpoint that receives
+  device readings, predictions are not saved, and the dashboard shows no
+  stored history or alerts. The database tables exist for this future work.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -99,14 +106,16 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── main.py        FastAPI app: request models, endpoints, CORS, error handling
 │   ├── config.py      runtime settings from SMART_HOME_* environment variables
 │   ├── logging_config.py  console and rotating file logging
+│   ├── database.py    SQLite connections, transactions and schema
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
 │   ├── js/app.js      calls the backend
 │   └── connection_test.html   simple /health check page
-├── tests/             pytest suite (331 tests)
+├── tests/             pytest suite (492 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
+├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
 ├── dataset/, documentation/   (empty)
 ├── pytest.ini
@@ -129,6 +138,9 @@ Services (backend/services/*.py)
    |  cross-field validation (HTTP 400), feature ordering
    v
 Trained model files (ai_models/*/models/*.pkl), loaded once at startup
+
+SQLite database (backend/database.py, data/smart_home.db)
+   created/upgraded at startup; not yet used by any endpoint
 ```
 
 ## Setup (Windows, PowerShell)
@@ -230,6 +242,7 @@ setting is a password or key.
 | `SMART_HOME_LOG_DIR` | `logs` | A folder; relative paths are inside the project folder. Created if missing |
 | `SMART_HOME_LOG_FILE` | `backend.log` | A file name only, without a folder |
 | `SMART_HOME_LOG_TO_FILE` | `true` | `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` |
+| `SMART_HOME_DB_PATH` | `data/smart_home.db` | A database file path, relative to the project folder or absolute. Not a folder, `:memory:` or a `file:` URI |
 
 An invalid value stops the backend at startup with a `ConfigError` that
 names the variable. An empty value uses the default.
@@ -285,6 +298,98 @@ If you change the port, the dashboard's `API_BASE_URL` in
   (`"POST /api/... HTTP/1.1" 200`) are printed to the console only, not to
   the log file, and include query strings such as `?appliance=Fan`.
 
+## Database
+
+**Status:** the storage infrastructure exists, but nothing writes to it
+yet. Telemetry ingestion (`POST /api/v1/telemetry`), history and alert
+endpoints, and dashboard history are not implemented. The prediction
+endpoints work exactly as before and do not read or write the database.
+
+### Architecture
+
+- SQLite through Python's built-in `sqlite3` module (no extra packages),
+  in `backend/database.py`.
+- One file, by default `data/smart_home.db` in the project folder
+  (setting `SMART_HOME_DB_PATH`). The folder and file are created when the
+  backend **starts**, never when a module is imported. The file is
+  excluded from Git.
+- **Initialization:** at startup the backend creates the tables if they
+  are missing and records the schema version in `schema_version`. Starting
+  again changes nothing. If initialization fails (for example the file is
+  not a database, or was created by a newer version of the backend), the
+  error is logged as CRITICAL and the backend does not start.
+- **Connections:** every unit of work opens its own connection and closes
+  it afterwards; no connection is shared between requests or threads, and
+  none stays open after shutdown. Each connection enforces foreign keys,
+  waits up to 5 seconds for a locked database, and returns rows that can be
+  read by column name.
+- **Transactions:** `database.transaction(conn)` runs a block as one
+  transaction: everything is committed together, or, if any statement
+  fails, everything is rolled back.
+- **WAL mode:** readers and the writer do not block each other. While the
+  backend runs you will also see `smart_home.db-wal` and
+  `smart_home.db-shm`; they are part of the database. WAL needs a local
+  disk (not a network folder) and is intended for this single backend
+  process.
+- All values are passed as SQL parameters, never pasted into SQL text.
+
+### Tables
+
+All tables are SQLite `STRICT` tables (wrong data types are rejected).
+Timestamps are UTC text in the form `2026-12-12T10:15:00.000Z`; other
+formats and impossible dates are rejected.
+
+| Table | Purpose | Main rules |
+|---|---|---|
+| `devices` | Registered ESP32 devices and the simulator | Unique `device_id`; type `esp32` or `simulator`; status `unknown` (default), `online`, `offline` |
+| `sensor_readings` | Temperature, humidity, light, CO2 from a device | Source `esp32`, `simulated` or `dataset`; `(device_id, sequence)` unique; sequence ≥ 0; no infinite values; humidity 0–100; light and CO2 ≥ 0 |
+| `occupancy_predictions` | Occupancy model result for a sensor reading | Probability and threshold 0–1; status must match (`Occupied` when probability ≥ threshold) |
+| `appliance_readings` | Fan and LED state and power | Appliance `Fan` or `LED`; state 0 or 1; power ≥ 0 and finite. Zero power is **not** treated as OFF |
+| `anomaly_events` | Detected anomalies | Linked to the one appliance reading that triggered it; score ≥ threshold; `acknowledged` 0/1, with `acknowledged_at` set only when acknowledged |
+| `energy_readings` | Measured energy per time interval | Energy ≥ 0; end after start; one row per device, appliance (or whole device, when `appliance_name` is empty) and interval start; `is_partial` marks intervals with missing samples (missing samples are never counted as zero) |
+| `energy_forecasts` | Energy model results | Energy ≥ 0; horizon > 0. The current model is whole-house (UCI data), so these are whole-house forecasts, not Fan/LED forecasts |
+| `system_events` | System events (device online/offline, rejected data, ...) | Severity `info`, `warning`, `error` or `critical` |
+| `schema_version` | Applied schema versions | Used to avoid re-creating tables and for future upgrades |
+
+**Deletion policy:** every foreign key uses `ON DELETE RESTRICT`. A device,
+reading or appliance reading that other records refer to cannot be deleted
+or renamed, so history is never removed by accident.
+
+### Inspecting the database
+
+Open it read-only, so nothing can be changed by mistake (run from the
+project folder after the backend has been started once):
+
+```powershell
+.\venv\Scripts\python.exe -c "import sqlite3; c = sqlite3.connect('file:data/smart_home.db?mode=ro', uri=True); print([r[0] for r in c.execute('SELECT name FROM sqlite_schema ORDER BY name')]); print(c.execute('SELECT * FROM schema_version').fetchall())"
+```
+
+A graphical tool such as DB Browser for SQLite also works; open the file
+in read-only mode while the backend is running.
+
+### Resetting the development database
+
+This permanently deletes everything stored in it. Stop the backend first,
+then:
+
+```powershell
+Remove-Item data\smart_home.db, data\smart_home.db-wal, data\smart_home.db-shm -ErrorAction SilentlyContinue
+```
+
+The next start creates a new, empty database. The automated tests never use
+this file: they use temporary databases that are deleted afterwards.
+
+### Current limitations
+
+- No endpoint writes or reads data yet (see Status above).
+- SQLite stores the number NaN as "missing" (NULL). Required columns
+  reject it, but in optional sensor columns the application must reject
+  NaN before saving (the existing validators already do).
+- Designed for one backend process on one machine. Several processes or
+  a network drive are not supported.
+- Schema upgrades are applied by version number at startup. There is no
+  automatic downgrade; a database from a newer version is refused.
+
 ## API endpoints
 
 | Method | Path | Purpose |
@@ -321,7 +426,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/occupancy/predict 
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 331 tests in about 1 minute. The tests load
+The suite currently passes: 492 tests in about 1.5 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

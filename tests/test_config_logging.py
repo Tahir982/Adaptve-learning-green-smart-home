@@ -76,6 +76,7 @@ def make_settings(tmp_path, **changes):
         log_dir=tmp_path / "nested" / "logs",
         log_file="test.log",
         log_to_file=True,
+        db_path=tmp_path / "test.db",
     )
     values.update(changes)
     return Settings(**values)

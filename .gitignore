@@ -43,10 +43,14 @@ secrets.*
 *.log.[0-9]*
 logs/
 
-# Local databases (runtime data, recreated by the backend).
+# Local databases (runtime data, recreated by the backend), e.g.
+# data/smart_home.db and its SQLite companion files (-wal, -shm, -journal).
 # Matches database files only; ai_models/*/data/ CSV datasets stay tracked.
 *.db
 *.db-*
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
 *.sqlite-*

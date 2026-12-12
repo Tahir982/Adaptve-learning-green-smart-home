@@ -42,6 +42,10 @@ DEFAULTS = {
     "LOG_DIR": "logs",
     "LOG_FILE": "backend.log",
     "LOG_TO_FILE": "true",
+    # SQLite database file. Relative paths are resolved against the
+    # project root. The file is created at application startup, never
+    # by importing a module.
+    "DB_PATH": "data/smart_home.db",
 }
 
 _TRUE = ("1", "true", "yes", "on")
@@ -63,6 +67,7 @@ class Settings:
     log_dir: Path
     log_file: str
     log_to_file: bool
+    db_path: Path
 
     @property
     def log_path(self):
@@ -165,11 +170,38 @@ def _parse_log_file(value):
     return value
 
 
-def _parse_log_dir(value):
+def _project_path(value):
+    # Relative paths are resolved from the project root, not from the
+    # current working directory.
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return path.resolve()
+
+
+def _parse_log_dir(value):
+    return _project_path(value)
+
+
+def _parse_db_path(value):
+    name = f"{ENV_PREFIX}DB_PATH"
+    if value.lower().startswith(":memory:") or value.lower().startswith(
+        "file:"
+    ):
+        raise ConfigError(
+            f"{name} must be a database file path; in-memory databases "
+            "and URIs are not supported."
+        )
+    if value.endswith(("/", "\\")) or Path(value).name in ("", ".", ".."):
+        raise ConfigError(
+            f"{name} must end with a file name, got {value!r}."
+        )
+    path = _project_path(value)
+    if path.is_dir():
+        raise ConfigError(
+            f"{name} points to an existing folder, not a file: {path}."
+        )
+    return path
 
 
 def load_settings(env=None):
@@ -196,4 +228,5 @@ def load_settings(env=None):
         log_dir=_parse_log_dir(_raw(env, "LOG_DIR")),
         log_file=_parse_log_file(_raw(env, "LOG_FILE")),
         log_to_file=_parse_bool("LOG_TO_FILE", _raw(env, "LOG_TO_FILE")),
+        db_path=_parse_db_path(_raw(env, "DB_PATH")),
     )
