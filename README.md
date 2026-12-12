@@ -35,7 +35,11 @@ dashboard:
   **synthetic** readings from six fixed scenarios to the telemetry endpoint
   with its own key. It is a development substitute for the ESP32, not
   hardware.
-- 817 automated tests (pytest).
+- Read-only history endpoints (`GET /api/v1/devices` and
+  `GET /api/v1/history/...`, see [History API](#history-api)) that return
+  stored readings, occupancy results, appliance readings and anomaly
+  events. **Temporarily available only from this computer** (loopback).
+- 1062 automated tests (pytest).
 
 **Not implemented:**
 
@@ -45,9 +49,10 @@ dashboard:
 - **Live sensor data.** No physical sensor is connected and no real
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
-- **History and alerts.** Telemetry is stored, but there is no endpoint to
-  read stored readings, predictions or anomaly events, and the dashboard
-  shows no history or alerts.
+- **Dashboard history and alerts.** The history endpoints exist, but the
+  dashboard doesn't use them yet. There is no alert management
+  (acknowledging events), no energy history and no remote (network)
+  access to history.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -117,10 +122,12 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── main.py        FastAPI app: request models, endpoints, CORS, error handling
 │   ├── config.py      runtime settings from SMART_HOME_* environment variables
 │   ├── logging_config.py  console and rotating file logging
-│   ├── database.py    SQLite connections, transactions and schema
+│   ├── database.py    SQLite connections (read-write and read-only), transactions and schema
 │   ├── api/telemetry_schemas.py   telemetry request and response models
+│   ├── api/history_schemas.py     history query rules and response models
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
-│                      telemetry_service.py (authentication, AI and storage)
+│                      telemetry_service.py (authentication, AI and storage),
+│                      history_service.py (read-only history queries)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -133,7 +140,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (817 tests)
+├── tests/             pytest suite (1062 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -160,7 +167,8 @@ Services (backend/services/*.py)
 Trained model files (ai_models/*/models/*.pkl), loaded once at startup
 
 SQLite database (backend/database.py, data/smart_home.db)
-   created/upgraded at startup; written by POST /api/v1/telemetry only
+   created/upgraded at startup; written by POST /api/v1/telemetry only;
+   read (read-only connection) by GET /api/v1/devices and /api/v1/history/*
 
 Software simulator (simulator/) or ESP32 (future)
    --X-Device-Key-->  POST /api/v1/telemetry
@@ -329,8 +337,9 @@ If you change the port, the dashboard's `API_BASE_URL` in
 
 ## Database
 
-**Status:** only `POST /api/v1/telemetry` writes to the database. History
-and alert endpoints, and dashboard history, are not implemented. The
+**Status:** only `POST /api/v1/telemetry` writes to the database. The
+[history endpoints](#history-api) only read it, through a read-only
+connection. Alert endpoints and dashboard history are not implemented. The
 prediction endpoints work exactly as before and do not read or write the
 database.
 
@@ -410,7 +419,7 @@ this file: they use temporary databases that are deleted afterwards.
 
 ### Current limitations
 
-- Only telemetry writes data; no endpoint reads it yet (see Status above).
+- Only telemetry writes data; the history endpoints only read it.
   `energy_readings`, `energy_forecasts` and `system_events` stay empty.
 - SQLite stores the number NaN as "missing" (NULL). Required columns
   reject it, but in optional sensor columns the application must reject
@@ -432,6 +441,11 @@ this file: they use temporary databases that are deleted afterwards.
 | POST | `/api/anomaly/demo/predict` | Same scoring with an empty history. Never reads or changes the live history. Used by the dashboard |
 | POST | `/api/anomaly/reset?appliance=Fan` | Clears live history for one appliance, or all if `appliance` is omitted. Does not clear telemetry device histories |
 | POST | `/api/v1/telemetry` | Authenticated device telemetry; see [Telemetry](#telemetry-post-apiv1telemetry). Its responses differ from the endpoints above |
+| GET | `/api/v1/devices` | Registered devices; see [History API](#history-api). **This computer only** |
+| GET | `/api/v1/history/environment` | Stored temperature, humidity, light and CO2. **This computer only** |
+| GET | `/api/v1/history/occupancy` | Stored occupancy results. **This computer only** |
+| GET | `/api/v1/history/appliances` | Stored Fan and LED state and power. **This computer only** |
+| GET | `/api/v1/history/anomalies` | Stored anomaly events. **This computer only** |
 
 Status codes:
 
@@ -922,7 +936,184 @@ WHERE r.device_id = 'sim-room-01' ORDER BY r.sequence;
   depend on the device's earlier readings and reset when the backend
   restarts.
 - Reading the last sequence needs access to the backend's database file.
-- No history or alert endpoints and no dashboard view of stored data yet.
+- The dashboard does not show stored data yet; the
+  [History API](#history-api) returns it.
+
+## History API
+
+Read-only endpoints that return what telemetry has stored, for the
+dashboard and for checking results. They never write to the database and
+never change the anomaly histories.
+
+| Path | Returns (one item per) |
+|---|---|
+| `GET /api/v1/devices` | registered device |
+| `GET /api/v1/history/environment` | sensor reading: temperature, humidity, light, CO2 |
+| `GET /api/v1/history/occupancy` | sensor reading: stored occupancy result |
+| `GET /api/v1/history/appliances` | appliance reading (Fan and LED: two per sensor reading) |
+| `GET /api/v1/history/anomalies` | stored anomaly event |
+
+**What the data is:** today every stored reading comes from the software
+simulator (`"source": "simulated"`): **synthetic values, not hardware
+measurements**. An ESP32 would be stored as `"source": "esp32"`. Anomaly
+events come from models trained on synthetic data and include **known
+false alarms**: normal switching OFF after ON, and the first normal reading
+after a fault (see [Scenarios](#scenarios)). They are model output, not
+confirmed faults.
+
+**No energy history:** the energy tables are empty and there is no energy
+history endpoint. (The energy model forecasts whole-house UCI energy, not
+Fan/LED energy.)
+
+### Access: this computer only (temporary)
+
+The five history endpoints answer **only clients on the same computer**:
+`127.0.0.1` or `::1`. Any other address, for example a phone or laptop on
+the home network, receives HTTP 403
+`{"detail": "History endpoints are available only from this computer (127.0.0.1 or ::1)."}`
+and no data. This check runs before the query parameters are checked.
+
+- The address checked is the network connection's own address, as reported
+  by the server. Query parameters and headers such as `X-Forwarded-For`
+  are not used, so a remote client cannot claim to be local.
+- Uvicorn itself (not this backend) replaces the client address with the
+  `X-Forwarded-For` value when the connection comes from 127.0.0.1. This
+  can only turn a local request into a refused one; a remote client cannot
+  use it. Do not put a reverse proxy on the same computer in front of the
+  backend: its requests would all appear local.
+- The history endpoints have **no other authentication**. Occupancy
+  history shows when someone is at home, so it is personal information.
+  Remote access to history needs proper authentication, which is a
+  separate, future task.
+- All other endpoints are unchanged: telemetry still accepts any address
+  with a valid key, and the prediction endpoints are open as before.
+
+### Query parameters
+
+| Parameter | Endpoints | Default | Rules |
+|---|---|---|---|
+| `device_id` | the four history endpoints (**required**) | none | Same rule as telemetry: letters, digits, `-`, `_`, `.`; starts with a letter or digit; up to 64 characters |
+| `start_time` | history | no lower limit | Server receive time, **inclusive** (`>=`) |
+| `end_time` | history | the time of the request | **Exclusive** (`<`). The applied value is returned in `filters.end_time` |
+| `limit` | all five | 100 | 1 to 1000 |
+| `offset` | all five | 0 | 0 to 1,000,000 |
+| `appliance_name` | appliances, anomalies | both | `Fan` or `LED` (exact case) |
+
+- **Timestamps:** `YYYY-MM-DDTHH:MM:SS`, optionally with 1 to 3 decimals,
+  then `Z` or an offset such as `+05:00`, for example
+  `2026-12-12T10:00:00Z` or `2026-12-12T15:00:00.250+05:00`. A time zone
+  is required. Times are converted to UTC and must lie between
+  2020-01-01T00:00:00Z and 2100-01-01T00:00:00Z. `start_time` must be
+  earlier than `end_time` (also than the default end, the current time).
+  In a URL a `+` must be written `%2B` (a plain `+` means a space).
+- Not accepted (HTTP 422, never corrected silently): a time without a time
+  zone, a date only, a Unix number, more than 3 decimals, impossible dates;
+  a limit or offset outside the range or not written with digits only
+  (`1.0`, `+5`, `" 5"`); unknown parameters (for example `appliance=Fan`);
+  a parameter given twice.
+- Filtering uses the **server receive time** (`received_at`), never the
+  device's own clock (`device_timestamp`, which may be missing).
+
+### Responses
+
+History endpoints:
+
+```json
+{
+  "success": true,
+  "device_id": "sim-room-01",
+  "filters": {"start_time": null, "end_time": "2026-12-12T10:20:00.000Z"},
+  "pagination": {"limit": 2, "offset": 0, "returned": 2, "total": 43, "has_more": true},
+  "items": [
+    {"reading_id": 43, "sequence": 42, "received_at": "2026-12-12T10:15:02.418Z",
+     "device_timestamp": "2026-12-12T10:15:02.400Z", "source": "simulated",
+     "temperature": 21.8, "humidity": 27.0, "light": 455.0, "co2": 950.0}
+  ]
+}
+```
+
+The appliances and anomalies endpoints also return
+`filters.appliance_name` (`"Fan"`, `"LED"` or `null`). Items:
+
+| Endpoint | Item fields |
+|---|---|
+| environment | `reading_id`, `sequence`, `received_at`, `device_timestamp`, `source`, `temperature`, `humidity`, `light`, `co2` |
+| occupancy | `reading_id`, `sequence`, `received_at`, `source`, `status` (`Occupied`/`Unoccupied`), `probability`, `threshold` |
+| appliances | `appliance_reading_id`, `reading_id`, `sequence`, `received_at`, `source`, `appliance_name`, `state` (`ON`/`OFF`), `power_w` |
+| anomalies | `event_id`, `appliance_reading_id`, `reading_id`, `sequence`, `received_at`, `source`, `appliance_name`, `state`, `power_w`, `anomaly_score`, `threshold`, `severity` |
+
+`GET /api/v1/devices` returns `success`, `pagination` and `items` with
+`device_id`, `device_type` (`esp32` or `simulator`), `name`, `created_at`,
+`last_seen_at`.
+
+- Times are UTC text such as `2026-12-12T10:15:02.418Z`.
+- The appliances endpoint has **no anomaly field**: only anomalies are
+  stored, so a reading without an event means "no anomaly event stored",
+  not "checked and confirmed normal". Combine it with the anomalies
+  endpoint (same `appliance_reading_id`).
+- Every anomaly is stored with `severity` `"warning"`: there is no
+  severity model.
+- Not returned: device keys (not stored at all), model file names, the
+  stored event description, the device `status` column (never updated).
+
+**Order:** newest first, and always the same for the same data. Readings:
+`received_at`, then `reading_id`, both descending. Appliances and
+anomalies: `received_at` and `reading_id` descending, then
+`appliance_name` (`Fan` before `LED`). Devices: `device_id` ascending.
+
+**Pagination:** `total` is the number of matching items, counted in the
+same database snapshot as the page. `has_more` is true when
+`offset + returned < total`. To read several pages without new readings
+shifting them, send the first response's `filters.end_time` as `end_time`
+with every following page.
+
+**Status codes:** 200 (also for no results: `"items": []`), 403 (not this
+computer), 404 `{"detail": "Device not found."}` (a valid but unregistered
+device ID), 422 (invalid parameters; same format as the other endpoints),
+503 `{"detail": "Database unavailable."}` (database file missing,
+not initialized, or locked), 500 `{"detail": "History query failed."}`.
+
+### Examples (PowerShell, on the computer running the backend)
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/devices
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/history/environment?device_id=sim-room-01&limit=10"
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/history/appliances?device_id=sim-room-01&appliance_name=Fan&start_time=2026-12-12T10:00:00Z&end_time=2026-12-12T11:00:00Z"
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/history/anomalies?device_id=sim-room-01&start_time=2026-12-12T15:00:00%2B05:00"
+```
+
+### How it reads the database
+
+- Each request opens its own **read-only** connection
+  (`connect_readonly()` in `backend/database.py`): SQLite URI `mode=ro`,
+  plus `PRAGMA query_only = ON`. Any write through it fails. A missing
+  database file is never created; the request returns 503.
+- The count and the page are read in one read transaction. With WAL, a
+  read neither waits for nor blocks telemetry writes.
+- The SQL is fixed text with parameters; values are never put into the SQL.
+  Every query filters on the device, so one device's data cannot appear
+  in another device's results. The existing index
+  `(device_id, received_at)` gives both the filter and the order; no index
+  or schema change was needed.
+
+### Limitations
+
+- This computer only, and no history authentication (see above).
+- Offset pagination: with a fixed `end_time` pages are stable for one
+  device. If the server clock moves backwards, the order by time can step
+  back.
+- Synthetic data and anomaly false alarms, as described above.
+- No alert management (events cannot be acknowledged), no energy history,
+  and the dashboard does not show history yet.
 
 ## Automated tests
 
@@ -930,7 +1121,7 @@ WHERE r.device_id = 'sim-room-01' ORDER BY r.sequence;
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 817 tests in about 2 minutes. The tests load
+The suite currently passes: 1062 tests in about 2 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

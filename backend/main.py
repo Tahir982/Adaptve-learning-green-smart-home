@@ -1,23 +1,37 @@
-﻿import logging
+﻿import ipaddress
+import logging
 import math
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from backend.api.history_schemas import (
+    AnomalyHistoryResponse,
+    ApplianceHistoryQuery,
+    ApplianceHistoryResponse,
+    DeviceListQuery,
+    DeviceListResponse,
+    EnvironmentHistoryResponse,
+    HistoryQuery,
+    OccupancyHistoryResponse
+)
 from backend.api.telemetry_schemas import (
     TelemetryRequest,
     TelemetryResponse
 )
 from backend.config import APP_VERSION, load_settings
-from backend.database import initialize_database
+from backend.database import initialize_database, utc_timestamp
+from backend.services import history_service
+from backend.services.history_service import HistoryError
 from backend.logging_config import setup_logging
 from backend.services.anomaly_service import AnomalyDetectionService
 from backend.services.occupancy_service import (
@@ -533,6 +547,176 @@ def ingest_telemetry(
 
     except Exception:
         raise _server_error("Telemetry processing", "Telemetry processing failed.")
+
+
+# ------------------------------------------------------------------
+# History (read-only; this computer only)
+# ------------------------------------------------------------------
+
+# Temporary restriction until history authentication exists: the
+# history endpoints answer only clients on this computer. The address
+# is the TCP peer that the server reports (request.client), never a
+# query parameter or a header such as X-Forwarded-For. 127.0.0.1 may
+# also arrive as the IPv4-mapped IPv6 address ::ffff:127.0.0.1 on a
+# dual-stack socket; it is the same client.
+LOOPBACK_ADDRESSES = (
+    ipaddress.ip_address("127.0.0.1"),
+    ipaddress.ip_address("::1"),
+)
+LOOPBACK_ONLY_DETAIL = (
+    "History endpoints are available only from this computer "
+    "(127.0.0.1 or ::1)."
+)
+
+
+def is_loopback_client(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except (TypeError, ValueError):
+        # No client, or a name such as "testclient": not loopback
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return address in LOOPBACK_ADDRESSES
+
+
+def require_loopback_client(request: Request):
+    """Refuse (HTTP 403) every client that is not on this computer.
+    Runs before the query parameters are validated, so a refused client
+    learns nothing about them and receives no data."""
+    host = request.client.host if request.client else None
+    if not is_loopback_client(host):
+        # The client address is not logged
+        logger.warning("Request refused: %s %s (HTTP 403, client is not "
+                       "loopback)", request.method, request.url.path)
+        raise HTTPException(status_code=403, detail=LOOPBACK_ONLY_DETAIL)
+
+
+def reject_repeated_query_parameters(request: Request):
+    # FastAPI would silently use the last value of ?limit=5&limit=50
+    names = [name for name, _ in request.query_params.multi_items()]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise RequestValidationError([
+            {
+                "type": "repeated_parameter",
+                "loc": ("query", name),
+                "msg": "Query parameter must not be repeated",
+                "input": request.query_params.getlist(name),
+            }
+            for name in repeated
+        ])
+
+
+HISTORY_GUARDS = [
+    Depends(require_loopback_client),
+    Depends(reject_repeated_query_parameters),
+]
+
+
+def _time_range(query):
+    """Return (start_time, end_time) as stored-format UTC text. end_time
+    defaults to the time of the request; start must be before end."""
+    end = query.end_time or datetime.now(timezone.utc)
+    if query.start_time is not None and query.start_time >= end:
+        raise RequestValidationError([{
+            "type": "value_error",
+            "loc": ("query", "start_time"),
+            "msg": "Value error, start_time must be earlier than end_time",
+            "input": utc_timestamp(query.start_time),
+        }])
+    start = (utc_timestamp(query.start_time)
+             if query.start_time is not None else None)
+    return start, utc_timestamp(end)
+
+
+def _pagination(query, items, total):
+    return {
+        "limit": query.limit,
+        "offset": query.offset,
+        "returned": len(items),
+        "total": total,
+        "has_more": query.offset + len(items) < total,
+    }
+
+
+def _history_failed(endpoint, error):
+    log = logger.error if error.status_code >= 500 else logger.warning
+    log("Request rejected: %s (HTTP %d, %s)", endpoint, error.status_code,
+        type(error).__name__)
+    return HTTPException(status_code=error.status_code, detail=error.detail)
+
+
+def _run_history(endpoint, query, read, appliance_name=False):
+    start, end = _time_range(query)
+    extra = {"appliance_name": query.appliance_name} if appliance_name else {}
+    try:
+        items, total = read(settings.db_path, query.device_id, start, end,
+                            query.limit, query.offset, **extra)
+    except HistoryError as error:
+        raise _history_failed(endpoint, error)
+    except Exception:
+        raise _server_error(endpoint, "History query failed.")
+    filters = {"start_time": start, "end_time": end, **extra}
+    return {
+        "success": True,
+        "device_id": query.device_id,
+        "filters": filters,
+        "pagination": _pagination(query, items, total),
+        "items": items,
+    }
+
+
+@app.get("/api/v1/devices", response_model=DeviceListResponse,
+         dependencies=HISTORY_GUARDS)
+def list_devices(query: Annotated[DeviceListQuery, Query()]):
+    try:
+        items, total = history_service.list_devices(
+            settings.db_path, query.limit, query.offset)
+    except HistoryError as error:
+        raise _history_failed("GET /api/v1/devices", error)
+    except Exception:
+        raise _server_error("GET /api/v1/devices", "History query failed.")
+    return {
+        "success": True,
+        "pagination": _pagination(query, items, total),
+        "items": items,
+    }
+
+
+@app.get("/api/v1/history/environment",
+         response_model=EnvironmentHistoryResponse,
+         dependencies=HISTORY_GUARDS)
+def environment_history(query: Annotated[HistoryQuery, Query()]):
+    return _run_history("GET /api/v1/history/environment", query,
+                        history_service.environment_history)
+
+
+@app.get("/api/v1/history/occupancy",
+         response_model=OccupancyHistoryResponse,
+         dependencies=HISTORY_GUARDS)
+def occupancy_history(query: Annotated[HistoryQuery, Query()]):
+    return _run_history("GET /api/v1/history/occupancy", query,
+                        history_service.occupancy_history)
+
+
+@app.get("/api/v1/history/appliances",
+         response_model=ApplianceHistoryResponse,
+         dependencies=HISTORY_GUARDS)
+def appliance_history(query: Annotated[ApplianceHistoryQuery, Query()]):
+    return _run_history("GET /api/v1/history/appliances", query,
+                        history_service.appliance_history,
+                        appliance_name=True)
+
+
+@app.get("/api/v1/history/anomalies",
+         response_model=AnomalyHistoryResponse,
+         dependencies=HISTORY_GUARDS)
+def anomaly_history(query: Annotated[ApplianceHistoryQuery, Query()]):
+    return _run_history("GET /api/v1/history/anomalies", query,
+                        history_service.anomaly_history,
+                        appliance_name=True)
 
 
 if __name__ == "__main__":

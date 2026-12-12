@@ -438,6 +438,46 @@ def connect(db_path=None, timeout=CONNECT_TIMEOUT_SECONDS):
 
 
 @contextmanager
+def connect_readonly(db_path=None, timeout=CONNECT_TIMEOUT_SECONDS):
+    """Context manager: a read-only connection that is always closed.
+
+    Used by the history endpoints. Unlike connect(), it never creates
+    the database file or its folder: a missing file raises
+    sqlite3.OperationalError ("unable to open database file").
+
+    Two protections:
+    - URI mode=ro: SQLite opens the file read-only, so every write
+      fails with "attempt to write a readonly database".
+    - PRAGMA query_only = ON: a second check inside SQLite.
+    Works with the WAL database: readers see the last committed data and
+    neither block nor are blocked by the telemetry writer.
+    """
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive number of seconds.")
+
+    # as_uri() needs an absolute path and percent-encodes characters
+    # such as spaces, "?" and "#" that would otherwise change the URI.
+    uri = _resolve_path(db_path).resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(
+        uri, uri=True, timeout=timeout, isolation_level=None
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        # PRAGMA values cannot be SQL parameters; this is an int
+        # computed from a validated float.
+        connection.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+        connection.execute("PRAGMA query_only = ON")
+        if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+            raise DatabaseError(
+                "SQLite query_only mode could not be enabled."
+            )
+        yield connection
+    finally:
+        connection.close()
+
+
+@contextmanager
 def transaction(connection):
     """Run a block as one transaction: commit if it succeeds, roll back
     if it raises (the exception is re-raised)."""

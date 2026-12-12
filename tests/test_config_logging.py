@@ -592,6 +592,12 @@ def test_routes_and_methods_unchanged():
         ("/api/anomaly/reset", ("POST",)),
         # Added in Task 11 (all routes above are unchanged)
         ("/api/v1/telemetry", ("POST",)),
+        # Added in Task 13: read-only, loopback clients only
+        ("/api/v1/devices", ("GET",)),
+        ("/api/v1/history/environment", ("GET",)),
+        ("/api/v1/history/occupancy", ("GET",)),
+        ("/api/v1/history/appliances", ("GET",)),
+        ("/api/v1/history/anomalies", ("GET",)),
     }
 
 
