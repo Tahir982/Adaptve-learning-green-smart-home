@@ -7,13 +7,22 @@ from datetime import datetime, timezone
 
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import (
+    Depends, FastAPI, Header, HTTPException, Path, Query, Request
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from backend.api.alert_schemas import (
+    AcknowledgeResponse,
+    AlertListResponse,
+    AlertQuery,
+    NoQuery,
+    parse_event_id
+)
 from backend.api.history_schemas import (
     AnomalyHistoryResponse,
     ApplianceHistoryQuery,
@@ -30,7 +39,7 @@ from backend.api.telemetry_schemas import (
 )
 from backend.config import APP_VERSION, load_settings
 from backend.database import initialize_database, utc_timestamp
-from backend.services import history_service
+from backend.services import alert_service, history_service
 from backend.services.history_service import HistoryError
 from backend.logging_config import setup_logging
 from backend.services.anomaly_service import AnomalyDetectionService
@@ -581,16 +590,20 @@ def is_loopback_client(host):
     return address in LOOPBACK_ADDRESSES
 
 
-def require_loopback_client(request: Request):
-    """Refuse (HTTP 403) every client that is not on this computer.
-    Runs before the query parameters are validated, so a refused client
-    learns nothing about them and receives no data."""
+def _refuse_unless_loopback(request, detail):
     host = request.client.host if request.client else None
     if not is_loopback_client(host):
         # The client address is not logged
         logger.warning("Request refused: %s %s (HTTP 403, client is not "
                        "loopback)", request.method, request.url.path)
-        raise HTTPException(status_code=403, detail=LOOPBACK_ONLY_DETAIL)
+        raise HTTPException(status_code=403, detail=detail)
+
+
+def require_loopback_client(request: Request):
+    """Refuse (HTTP 403) every client that is not on this computer.
+    Runs before the query parameters are validated, so a refused client
+    learns nothing about them and receives no data."""
+    _refuse_unless_loopback(request, LOOPBACK_ONLY_DETAIL)
 
 
 def reject_repeated_query_parameters(request: Request):
@@ -717,6 +730,113 @@ def anomaly_history(query: Annotated[ApplianceHistoryQuery, Query()]):
     return _run_history("GET /api/v1/history/anomalies", query,
                         history_service.anomaly_history,
                         appliance_name=True)
+
+
+# ------------------------------------------------------------------
+# Alerts (stored anomaly events; this computer only)
+# ------------------------------------------------------------------
+
+ALERTS_ENDPOINT = "GET /api/v1/alerts"
+ACKNOWLEDGE_ENDPOINT = "POST /api/v1/alerts/{event_id}/acknowledge"
+ALERTS_LOOPBACK_DETAIL = (
+    "Alert endpoints are available only from this computer "
+    "(127.0.0.1 or ::1)."
+)
+CROSS_SITE_DETAIL = (
+    "Alerts can only be acknowledged from this computer's dashboard."
+)
+
+
+def require_loopback_for_alerts(request: Request):
+    """The same loopback-only rule as the history endpoints (Task 13),
+    with a message that names the alert endpoints."""
+    _refuse_unless_loopback(request, ALERTS_LOOPBACK_DETAIL)
+
+
+def reject_cross_site_requests(request: Request):
+    """Refuse a state-changing request that a web page sent from
+    another site.
+
+    The loopback check alone is not enough for a write: a web page from
+    any site, open in a browser on this computer, could send a POST to
+    127.0.0.1, and it would arrive from a loopback address. Browsers
+    always add an Origin header to such a request. If it is present, it
+    must be one of the configured dashboard origins (SMART_HOME_CORS_ORIGINS);
+    otherwise the request is refused before anything is changed.
+    The header is only used to refuse: a request without it (a local
+    program such as PowerShell or curl) still has to pass the loopback
+    check, and a forged Origin cannot unlock anything that the loopback
+    check refuses."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in settings.cors_origins:
+        logger.warning("Request refused: %s %s (HTTP 403, cross-site "
+                       "request)", request.method, request.url.path)
+        raise HTTPException(status_code=403, detail=CROSS_SITE_DETAIL)
+
+
+ALERT_GUARDS = [
+    Depends(require_loopback_for_alerts),
+    Depends(reject_repeated_query_parameters),
+]
+ACKNOWLEDGE_GUARDS = ALERT_GUARDS + [Depends(reject_cross_site_requests)]
+
+
+def _event_id(event_id: str = Path(
+        ..., description="ID of the alert (anomaly event): a positive "
+                         "whole number")):
+    try:
+        return parse_event_id(event_id)
+    except ValueError as error:
+        raise RequestValidationError([{
+            "type": "value_error",
+            "loc": ("path", "event_id"),
+            "msg": f"Value error, {error}",
+            "input": event_id,
+        }])
+
+
+@app.get("/api/v1/alerts", response_model=AlertListResponse,
+         dependencies=ALERT_GUARDS)
+def list_alerts(query: Annotated[AlertQuery, Query()]):
+    start, end = _time_range(query)
+    try:
+        items, total = alert_service.list_alerts(
+            settings.db_path, query.device_id, query.appliance_name,
+            query.acknowledged, start, end, query.limit, query.offset)
+    except HistoryError as error:
+        raise _history_failed(ALERTS_ENDPOINT, error)
+    except Exception:
+        raise _server_error(ALERTS_ENDPOINT, "Alert query failed.")
+    return {
+        "success": True,
+        "filters": {
+            "device_id": query.device_id,
+            "appliance_name": query.appliance_name,
+            "acknowledged": query.acknowledged,
+            "start_time": start,
+            "end_time": end,
+        },
+        "pagination": _pagination(query, items, total),
+        "items": items,
+    }
+
+
+@app.post("/api/v1/alerts/{event_id}/acknowledge",
+          response_model=AcknowledgeResponse,
+          dependencies=ACKNOWLEDGE_GUARDS)
+def acknowledge_alert(
+    query: Annotated[NoQuery, Query()],
+    event_id: int = Depends(_event_id)
+):
+    try:
+        item, already = alert_service.acknowledge_alert(
+            settings.db_path, event_id)
+    except HistoryError as error:
+        raise _history_failed(ACKNOWLEDGE_ENDPOINT, error)
+    except Exception:
+        raise _server_error(ACKNOWLEDGE_ENDPOINT,
+                            "Alert acknowledgement failed.")
+    return {"success": True, "already_acknowledged": already, "alert": item}
 
 
 if __name__ == "__main__":

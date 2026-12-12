@@ -39,7 +39,11 @@ dashboard:
   `GET /api/v1/history/...`, see [History API](#history-api)) that return
   stored readings, occupancy results, appliance readings and anomaly
   events. **Temporarily available only from this computer** (loopback).
-- 1062 automated tests (pytest).
+- Alert management (`GET /api/v1/alerts` and
+  `POST /api/v1/alerts/{event_id}/acknowledge`, see [Alerts](#alerts)):
+  list stored anomaly alerts and mark them as reviewed. The status is
+  stored in SQLite and survives restarts. This computer only.
+- 1205 automated tests (pytest).
 
 **Not implemented:**
 
@@ -49,10 +53,9 @@ dashboard:
 - **Live sensor data.** No physical sensor is connected and no real
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
-- **Dashboard history and alerts.** The history endpoints exist, but the
-  dashboard doesn't use them yet. There is no alert management
-  (acknowledging events), no energy history and no remote (network)
-  access to history.
+- **Dashboard history and alerts.** The history and alert endpoints
+  exist, but the dashboard doesn't use them yet. There is no energy
+  history and no remote (network) access to history or alerts.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -125,9 +128,11 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── database.py    SQLite connections (read-write and read-only), transactions and schema
 │   ├── api/telemetry_schemas.py   telemetry request and response models
 │   ├── api/history_schemas.py     history query rules and response models
+│   ├── api/alert_schemas.py       alert query rules and response models
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
 │                      telemetry_service.py (authentication, AI and storage),
-│                      history_service.py (read-only history queries)
+│                      history_service.py (read-only history queries),
+│                      alert_service.py (alert list and acknowledgement)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -140,7 +145,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1062 tests)
+├── tests/             pytest suite (1205 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -167,8 +172,10 @@ Services (backend/services/*.py)
 Trained model files (ai_models/*/models/*.pkl), loaded once at startup
 
 SQLite database (backend/database.py, data/smart_home.db)
-   created/upgraded at startup; written by POST /api/v1/telemetry only;
-   read (read-only connection) by GET /api/v1/devices and /api/v1/history/*
+   created/upgraded at startup; written by POST /api/v1/telemetry
+   (readings and results) and by POST /api/v1/alerts/{event_id}/acknowledge
+   (acknowledgement columns only); read (read-only connection) by
+   GET /api/v1/devices, /api/v1/history/* and /api/v1/alerts
 
 Software simulator (simulator/) or ESP32 (future)
    --X-Device-Key-->  POST /api/v1/telemetry
@@ -337,9 +344,11 @@ If you change the port, the dashboard's `API_BASE_URL` in
 
 ## Database
 
-**Status:** only `POST /api/v1/telemetry` writes to the database. The
-[history endpoints](#history-api) only read it, through a read-only
-connection. Alert endpoints and dashboard history are not implemented. The
+**Status:** `POST /api/v1/telemetry` writes readings and results. The
+only other write is [alert acknowledgement](#alerts), which sets two
+columns (`acknowledged`, `acknowledged_at`) of one anomaly event. The
+[history endpoints](#history-api) and the alert list only read, through a
+read-only connection. Dashboard history is not implemented. The
 prediction endpoints work exactly as before and do not read or write the
 database.
 
@@ -419,7 +428,8 @@ this file: they use temporary databases that are deleted afterwards.
 
 ### Current limitations
 
-- Only telemetry writes data; the history endpoints only read it.
+- Only telemetry writes data, apart from alert acknowledgement (two
+  columns of `anomaly_events`). Nothing is ever deleted.
   `energy_readings`, `energy_forecasts` and `system_events` stay empty.
 - SQLite stores the number NaN as "missing" (NULL). Required columns
   reject it, but in optional sensor columns the application must reject
@@ -446,6 +456,8 @@ this file: they use temporary databases that are deleted afterwards.
 | GET | `/api/v1/history/occupancy` | Stored occupancy results. **This computer only** |
 | GET | `/api/v1/history/appliances` | Stored Fan and LED state and power. **This computer only** |
 | GET | `/api/v1/history/anomalies` | Stored anomaly events. **This computer only** |
+| GET | `/api/v1/alerts` | Stored anomaly alerts with their acknowledgement status; see [Alerts](#alerts). **This computer only** |
+| POST | `/api/v1/alerts/{event_id}/acknowledge` | Marks one alert as reviewed. **This computer only** |
 
 Status codes:
 
@@ -1112,8 +1124,161 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/history/anomalies?device_id=sim-
   device. If the server clock moves backwards, the order by time can step
   back.
 - Synthetic data and anomaly false alarms, as described above.
-- No alert management (events cannot be acknowledged), no energy history,
-  and the dashboard does not show history yet.
+- No energy history, and the dashboard does not show history yet.
+  Acknowledgement status is reported by [Alerts](#alerts), not by
+  `/api/v1/history/anomalies` (its response is unchanged).
+
+## Alerts
+
+An **alert** is a stored anomaly event: a Fan or LED reading that the
+anomaly model flagged when telemetry arrived. Alerts can be listed and
+**acknowledged**.
+
+**Acknowledging an alert only records that a person has reviewed it.** It
+does not mean the appliance was checked or repaired, and it does not say
+whether the alert was a real fault or a false alarm. It changes nothing
+else: the reading, the score, the threshold, the severity and the
+detection time stay exactly as stored, and the anomaly models are not
+affected.
+
+Reminder: today's alerts come from **synthetic** simulator data and
+models trained on synthetic data, and include **known false alarms**
+(normal switching OFF after ON, the first normal reading after a fault;
+see [Scenarios](#scenarios)).
+
+### `GET /api/v1/alerts`
+
+Newest first. All parameters are optional:
+
+| Parameter | Default | Rules |
+|---|---|---|
+| `device_id` | all devices | Telemetry device ID rule. A valid but unregistered ID returns 404 |
+| `appliance_name` | both | `Fan` or `LED` |
+| `acknowledged` | both | exactly `true` or `false` |
+| `start_time` | no lower limit | Detection time, **inclusive**; same timestamp rules as the [History API](#query-parameters) |
+| `end_time` | time of the request (returned in `filters`) | **Exclusive** |
+| `limit` | 100 | 1 to 1000 |
+| `offset` | 0 | 0 to 1,000,000 |
+
+Unknown or repeated parameters and anything else invalid return HTTP 422
+(nothing is corrected silently).
+
+```json
+{
+  "success": true,
+  "filters": {"device_id": "sim-room-01", "appliance_name": null, "acknowledged": false,
+              "start_time": null, "end_time": "2026-12-12T13:49:32.236Z"},
+  "pagination": {"limit": 100, "offset": 0, "returned": 1, "total": 1, "has_more": false},
+  "items": [
+    {"event_id": 3, "device_id": "sim-room-01", "appliance_name": "Fan",
+     "detected_at": "2026-12-12T13:49:32.128Z", "reading_id": 6, "sequence": 5,
+     "source": "simulated", "state": "ON", "power_w": 45.0,
+     "anomaly_score": 0.2212, "threshold": 0.1439, "severity": "warning",
+     "status": "unacknowledged", "acknowledged": false, "acknowledged_at": null}
+  ]
+}
+```
+
+- `event_id` is the alert ID; it is the same value as `event_id` in
+  `GET /api/v1/history/anomalies`.
+- `detected_at` is the server receive time of the reading that raised the
+  alert (UTC).
+- `status` is `"unacknowledged"` or `"acknowledged"`; `acknowledged` is the
+  same as true/false, and `acknowledged_at` is the time of acknowledgement
+  (UTC) or `null`.
+- `severity` is always `"warning"`: there is no severity model.
+- Order: `detected_at`, then `event_id`, both descending. `total` and the
+  page come from one database snapshot. To read further pages without new
+  alerts shifting them, send the first response's `filters.end_time` as
+  `end_time`.
+
+### `POST /api/v1/alerts/{event_id}/acknowledge`
+
+No request body and no query parameters. `event_id` must be a positive
+whole number (digits only).
+
+```json
+{
+  "success": true,
+  "already_acknowledged": false,
+  "alert": {"event_id": 2, "device_id": "sim-room-01", "appliance_name": "Fan",
+            "detected_at": "2026-12-12T13:49:32.055Z", "reading_id": 5, "sequence": 4,
+            "source": "simulated", "state": "ON", "power_w": 101.0,
+            "anomaly_score": 0.1957, "threshold": 0.1439, "severity": "warning",
+            "status": "acknowledged", "acknowledged": true,
+            "acknowledged_at": "2026-12-12T13:49:32.219Z"}
+}
+```
+
+- Changes **one** alert: sets `acknowledged` to 1 and `acknowledged_at` to
+  the current UTC time, in one transaction. Other alerts, also of the same
+  device or appliance, are not touched. If anything fails, nothing is
+  changed (rollback).
+- **Repeating it is safe:** an alert that is already acknowledged is
+  returned with `"already_acknowledged": true` and its **original**
+  `acknowledged_at`; nothing is written. Simultaneous requests for the
+  same alert are serialized: exactly one of them records the time.
+- There is no "un-acknowledge" and nothing is ever deleted.
+- Status codes: 200 (acknowledged now, or already), 403 (not this
+  computer, or a request from another web site), 404
+  `{"detail": "Alert not found."}`, 422 (invalid `event_id` or any query
+  parameter), 503 `{"detail": "Database unavailable."}` (missing,
+  not initialized, or locked for more than 5 seconds), 500
+  `{"detail": "Alert acknowledgement failed."}`.
+
+**Persistence:** the status is stored only in SQLite
+(`anomaly_events.acknowledged` and `acknowledged_at`, which the database
+schema already had, with a check that keeps them consistent). There is no
+copy in memory, so it survives a backend restart. No schema change or
+migration was needed.
+
+### Security
+
+- **This computer only**, like the history endpoints: clients other than
+  `127.0.0.1` / `::1` get HTTP 403
+  `{"detail": "Alert endpoints are available only from this computer (127.0.0.1 or ::1)."}`.
+  The address is the connection's own; `X-Forwarded-For`, `X-Real-IP`,
+  `Forwarded`, `Host` and `Origin` cannot unlock access.
+- **Other web sites cannot acknowledge alerts.** A web page from any site,
+  open in a browser on this computer, could otherwise send the POST to
+  127.0.0.1. Browsers add an `Origin` header to such requests; if it is
+  present and is not one of the dashboard origins in
+  `SMART_HOME_CORS_ORIGINS`, the request is refused (HTTP 403,
+  `"Alerts can only be acknowledged from this computer's dashboard."`)
+  before anything changes. The header is only ever used to refuse:
+  programs without it (PowerShell, curl) still need to be on this
+  computer.
+- **No other authentication.** Any program running on this computer can
+  list and acknowledge alerts.
+- **Do not put a reverse proxy on this computer in front of the backend.**
+  Its requests come from 127.0.0.1, so it would expose these endpoints,
+  including the acknowledgement, to remote clients.
+
+### Examples (PowerShell, on the computer running the backend)
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts?acknowledged=false"
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts?device_id=sim-room-01&appliance_name=Fan&limit=10"
+```
+
+```powershell
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/alerts/2/acknowledge
+```
+
+### Limitations
+
+- This computer only, no user accounts: the database does not record
+  **who** acknowledged an alert, only when.
+- Acknowledgement cannot be undone through the API, and alerts are never
+  deleted or grouped (each anomalous reading is its own alert).
+- `/api/v1/history/anomalies` does not show the acknowledgement status
+  (its response format is unchanged); use `/api/v1/alerts`.
+- The alert list uses the detection-time index; a count over many
+  thousands of alerts takes a few milliseconds (6,000 alerts: about 6 ms).
+- The dashboard does not show alerts yet.
 
 ## Automated tests
 
@@ -1121,7 +1286,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/history/anomalies?device_id=sim-
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1062 tests in about 2 minutes. The tests load
+The suite currently passes: 1205 tests in about 2 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

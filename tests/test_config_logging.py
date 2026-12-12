@@ -598,6 +598,9 @@ def test_routes_and_methods_unchanged():
         ("/api/v1/history/occupancy", ("GET",)),
         ("/api/v1/history/appliances", ("GET",)),
         ("/api/v1/history/anomalies", ("GET",)),
+        # Added in Task 14: loopback clients only
+        ("/api/v1/alerts", ("GET",)),
+        ("/api/v1/alerts/{event_id}/acknowledge", ("POST",)),
     }
 
 

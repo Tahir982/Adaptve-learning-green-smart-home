@@ -210,8 +210,8 @@ def _appliance_item(row):
 
 
 def _anomaly_item(row):
-    # The stored description only restates score and threshold, and
-    # acknowledged is always 0 until alert management exists.
+    # The stored description only restates score and threshold.
+    # Acknowledgement is reported by GET /api/v1/alerts, not here.
     return {
         "event_id": row["event_id"],
         **_appliance_item(row),
