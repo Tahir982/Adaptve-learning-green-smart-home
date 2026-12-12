@@ -29,17 +29,22 @@ dashboard:
   [Telemetry](#telemetry-post-apiv1telemetry)). It accepts one reading
   (environment, Fan and LED) from a device that has a key, runs the
   occupancy and anomaly models, and stores the reading and the results in
-  the database. **It has only been exercised by automated tests and manual
-  requests; no ESP32 or simulator sends to it yet.**
-- 706 automated tests (pytest).
+  the database. No ESP32 sends to it yet.
+- A software telemetry simulator (`simulator/`, see
+  [Software telemetry simulator](#software-telemetry-simulator)) that sends
+  **synthetic** readings from six fixed scenarios to the telemetry endpoint
+  with its own key. It is a development substitute for the ESP32, not
+  hardware.
+- 817 automated tests (pytest).
 
 **Not implemented:**
 
 - **Hardware integration.** There is no ESP32 firmware, wiring, sensor code
   or relay control. `hardware/esp32/` and `hardware/circuit_simulation/` are
   empty.
-- **Live sensor data.** The dashboard demonstrations use fixed inputs, not
-  live readings. No device or simulator sends telemetry yet.
+- **Live sensor data.** No physical sensor is connected and no real
+  appliance has been measured. The dashboard demonstrations use fixed
+  inputs; the simulator sends synthetic readings.
 - **History and alerts.** Telemetry is stored, but there is no endpoint to
   read stored readings, predictions or anomaly events, and the dashboard
   shows no history or alerts.
@@ -121,7 +126,14 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── css/style.css
 │   ├── js/app.js      calls the backend
 │   └── connection_test.html   simple /health check page
-├── tests/             pytest suite (706 tests)
+├── simulator/         software telemetry simulator (synthetic readings; not hardware)
+│   ├── config.py      settings from SMART_HOME_* environment variables
+│   ├── scenarios.py   scenarios A-F (fixed values, optional seeded noise)
+│   ├── device.py      payloads and sequence numbers
+│   ├── client.py      HTTP client (httpx) with safe retries
+│   ├── main.py        command line: python -m simulator.main
+│   └── verify.py      read-only database check: python -m simulator.verify
+├── tests/             pytest suite (817 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -150,7 +162,8 @@ Trained model files (ai_models/*/models/*.pkl), loaded once at startup
 SQLite database (backend/database.py, data/smart_home.db)
    created/upgraded at startup; written by POST /api/v1/telemetry only
 
-Device or simulator (future)  --X-Device-Key-->  POST /api/v1/telemetry
+Software simulator (simulator/) or ESP32 (future)
+   --X-Device-Key-->  POST /api/v1/telemetry
    -> occupancy model + anomaly models (existing services) -> SQLite
 ```
 
@@ -445,8 +458,9 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/occupancy/predict 
 | | What it is | Status |
 |---|---|---|
 | Dataset demonstrations | The dashboard sends fixed inputs from the datasets to the prediction endpoints. Nothing is stored | Working |
-| Authenticated telemetry | A client with a key sends one reading to `/api/v1/telemetry`; it is scored and stored | Implemented and tested with automated requests only |
-| ESP32 hardware integration | Firmware that reads real sensors and sends telemetry | **Not started**: no hardware, firmware or simulator exists yet |
+| Authenticated telemetry | A client with a key sends one reading to `/api/v1/telemetry`; it is scored and stored | Working; used by the software simulator and the automated tests |
+| Software simulator | `simulator/` sends **synthetic** readings with the simulator key; stored with source `simulated` | Working (see [Software telemetry simulator](#software-telemetry-simulator)) |
+| ESP32 hardware integration | Firmware that reads real sensors and sends telemetry | **Not started**: no hardware, firmware, sensors or real appliance measurements |
 
 ### Authentication setup
 
@@ -651,8 +665,8 @@ start again from 0, the device needs a new `device_id`.
 
 ### Current limitations
 
-- No ESP32 firmware or simulator exists; the endpoint has only been
-  exercised by automated tests and manual requests.
+- No ESP32 firmware exists; the endpoint is used only by the software
+  simulator, the automated tests and manual requests.
 - Use HTTPS (or a trusted local network) when a real device sends the key:
   the backend itself serves plain HTTP.
 - One key per kind of client, no key rotation, no per-device keys and no
@@ -663,13 +677,260 @@ start again from 0, the device needs a new `device_id`.
   backend cannot verify that the device clock is right.
 - History is not read back after a restart (see above).
 
+## Software telemetry simulator
+
+**What it is:** a Python program that behaves like a single-room device
+and sends readings to `POST /api/v1/telemetry`, for development and
+evaluation while the ESP32 hardware is not available.
+
+**What it is not:**
+
+- Its readings are **synthetic**: chosen values, not measurements. No ESP32
+  firmware is implemented, no physical sensor is connected and no real
+  appliance is measured.
+- Anomaly results come from the existing models, which were trained on
+  **synthetic** appliance data. Detection of real faults is not verified.
+- Every console line says `[SIMULATED]`, and the backend stores the
+  readings with source `simulated` (decided by the simulator key, not by
+  the simulator).
+
+### Architecture
+
+```
+simulator/scenarios.py  fixed scenario steps (optional seeded noise)
+        |
+simulator/device.py     payload with device_id, sequence, UTC timestamp
+        |
+simulator/client.py     POST /api/v1/telemetry, X-Device-Key, retries
+        |
+backend (unchanged)     validation, models, transaction -> SQLite
+        |
+simulator/verify.py     read-only check of what was stored
+```
+
+- The simulator never imports the backend and never writes to the
+  database: everything goes through the authenticated API. It opens the
+  database only **read-only**, to find the last stored sequence number
+  and for `simulator.verify`.
+- HTTP client: `httpx`, already a project dependency (no new package).
+- The request body has only the API's fields. It never sends `source`,
+  `device_type` or `humidity_ratio`.
+
+### Scenarios
+
+Room values are the medians of the UCI occupancy training data (occupied
+21.8 °C, 26.4 %, 454 lux, 944 ppm; unoccupied 20.2 °C, 26.2 %, 0 lux,
+446 ppm). The room has no daylight, so light follows the LED (455 lux ON,
+0 lux OFF). Appliance values are those of the synthetic generator the
+anomaly models were trained on
+(`appliance_anomaly_detection/src/01_generate_development_data.py`): Fan
+45 W normal, 100 W "high", 0 W "shutdown"; LED 12 W normal, 35 W "high".
+An appliance that is OFF reports 0 W.
+
+"Measured result" is what the current models returned for the fixed
+values on a **new** device. The simulator always prints the API's actual
+answer, which can differ (for example after other readings from the same
+device).
+
+| | Scenario | Purpose and values | Measured result |
+|---|---|---|---|
+| A | `occupied` (6 steps) | Normal occupied room: 21.8–21.9 °C, 27 %, 455 lux, 950–980 ppm; Fan ON ~45 W, LED ON ~12 W | Occupied (0.857–0.967); Fan and LED Normal |
+| B | `unoccupied` (6) | Empty room: 20.2 °C, 26 %, 0 lux, 446 ppm; Fan and LED OFF, 0 W | Unoccupied (0.000); Normal on a device that was already OFF. **After ON readings** (e.g. after A) the OFF readings are flagged as Anomaly: a known false alarm |
+| C | `fan-high` (7) | Fan ON 45 W, then **100 and 101 W** (steps 4–5), then 45 W; LED normal | Fan Anomaly at steps 4–5, and at step 6 (first normal reading after the fault); LED Normal |
+| D | `led-high` (7) | LED ON 12 W, then **35 and 35.5 W** (steps 4–5), then 12 W; Fan normal | LED Anomaly at steps 4–6; Fan Normal |
+| E | `shutdown` (7) | Fan commanded ON but **0 W** at steps 4–5; LED normal | Fan Anomaly at steps 4–6; LED Normal |
+| F | `transition` (10) | LED off, fan off, room empties (temperature ≤ 0.2 °C, humidity ≤ 0.2 %, CO2 ≤ 100 ppm change per step), then both back on | Occupied while lit, Unoccupied while dark. Every normal OFF reading after ON is flagged (LED steps 3–6, Fan steps 4–7): **false alarms**; switching back ON is Normal |
+
+`python -m simulator.main --list` prints each scenario's purpose, values,
+expected behaviour and limitations.
+
+**What the scenarios show about the models:** the injected faults (C, D,
+E) are detected, but so is ordinary switching OFF (B after ON, F), and the
+first normal reading after a fault. This matches the false-alarm rate
+reported under [Important limitations](#important-limitations) and is a
+property of the current models, which this project has not changed.
+
+### Set-up and launch (PowerShell)
+
+The backend and the simulator need the **same** simulator key. Both read
+`SMART_HOME_SIMULATOR_API_KEY`. Generate one (in each PowerShell window,
+or copy the value from the first window to the second):
+
+```powershell
+$env:SMART_HOME_SIMULATOR_API_KEY = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+Window 1, the backend (from the project folder):
+
+```powershell
+.\venv\Scripts\python.exe -m backend.main
+```
+
+Window 2, the simulator, with the same key set:
+
+```powershell
+.\venv\Scripts\python.exe -m simulator.main --scenario A
+```
+
+Other modes:
+
+```powershell
+.\venv\Scripts\python.exe -m simulator.main --scenario C --once
+```
+
+```powershell
+.\venv\Scripts\python.exe -m simulator.main --scenario all
+```
+
+```powershell
+.\venv\Scripts\python.exe -m simulator.main --scenario F --continuous --interval 5
+```
+
+| Option | Meaning |
+|---|---|
+| `--scenario X` | `A`–`F`, a name (`occupied`, `unoccupied`, `fan-high`, `led-high`, `shutdown`, `transition`) or `all`. Default `A` |
+| `--once` | Single reading: the scenario's first step |
+| `--count N` | N readings per scenario (the steps repeat) |
+| `--continuous` | Repeat until **Ctrl+C**, which stops cleanly and prints a summary |
+| `--interval S` | Seconds between readings |
+| `--device-id ID` | Device to simulate |
+| `--vary` / `--seed N` | Add small noise from a seeded generator (same seed, same readings) |
+| `--start-sequence N` | First sequence number (see below) |
+| `--list` | Describe the scenarios (needs no key) |
+
+Settings (environment variables):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMART_HOME_SIMULATOR_API_KEY` | none (required) | Simulator key; must equal the backend's |
+| `SMART_HOME_SIMULATOR_DEVICE_ID` | `sim-room-01` | Device ID (same rules as the API) |
+| `SMART_HOME_API_URL` | `http://127.0.0.1:8000` | Backend address |
+| `SMART_HOME_SIMULATOR_INTERVAL` | `2` | Seconds between readings (0 to 3600) |
+| `SMART_HOME_SIMULATOR_SEED` | `42` | Seed for `--vary` |
+| `SMART_HOME_DB_PATH` | `data/smart_home.db` | The backend's database, read only to find the last sequence |
+
+Exit codes: 0 every reading stored; 1 stopped on a rejected or unconfirmed
+reading; 2 configuration error; 130 stopped with Ctrl+C.
+
+### Authentication
+
+- The simulator sends the key in `X-Device-Key` and never prints it (the
+  banner shows `key: set (hidden)`).
+- The backend decides the source from the key: the simulator key gives
+  source `simulated` and device type `simulator`. A device ID already
+  registered as an ESP32 is refused (HTTP 403).
+- A wrong key gives HTTP 401: the simulator stops at once and does not
+  retry.
+
+### Sequence numbers, retries and errors
+
+- **Start:** the simulator opens the database **read-only** and continues
+  at the device's highest stored sequence + 1. If the database file does
+  not exist yet, or the device has no readings, it starts at 0.
+  `--start-sequence N` overrides this; the server still checks it.
+- The counter moves on **only** when the API confirms the reading was
+  stored. A rejected or unconfirmed reading does not use up a number.
+- **Retries** (at most 3 attempts, 1 second apart) happen only after a
+  timeout (connect 3 s, response 10 s), a connection error or HTTP 500,
+  and always resend **exactly the same payload**: same sequence, same
+  timestamp, same readings.
+- A duplicate answer (409 "already been processed") **after** a timeout or
+  500 means an earlier attempt was stored and only its answer was lost: the
+  reading is counted as stored (without predictions) and is not resent.
+- A 409 on the first attempt (duplicate or lower sequence), 401, 403, 422
+  or 503 stops the run. The simulator never searches for another sequence
+  number that the server would accept.
+- If a run stops without confirmation, the next run reads the last stored
+  sequence from the database and continues from there.
+- The simulator must run on the same computer as the backend to read the
+  database; otherwise use `--start-sequence`.
+
+### Example console output
+
+From a real run of scenario C against the backend (abridged: steps 1–2 and
+6–7 removed):
+
+```
+SOFTWARE SIMULATOR - synthetic readings, not hardware data. No ESP32 or physical sensor is involved.
+Device sim-room-01 | API http://127.0.0.1:8000 | key: set (hidden) | interval 0 s | fixed values
+Start sequence: no stored readings for this device: starting at 0
+
+[SIMULATED] sim-room-01  seq 2  scenario C: Fan abnormal power  (step 3/7)
+  Submitted : T 21.80 degC | RH 27.00 % | Light 455.0 lux | CO2 950.0 ppm | Fan ON  45.40 W | LED ON  11.90 W
+  HTTP 200  : ACCEPTED, stored (4 records: 1 sensor reading, 1 occupancy prediction, 2 appliance readings, 0 anomaly event(s)); source=simulated
+  Predicted : Occupancy Occupied (probability 0.857, threshold 0.60) | Fan Normal (score -0.140 < threshold 0.144) | LED Normal (score -0.147 < threshold 0.143)
+
+[SIMULATED] sim-room-01  seq 3  scenario C: Fan abnormal power  (step 4/7)
+  Scenario  : Fan fault injected: about 100 W while ON
+  Submitted : T 21.80 degC | RH 27.00 % | Light 455.0 lux | CO2 950.0 ppm | Fan ON  100.00 W | LED ON  12.20 W
+  HTTP 200  : ACCEPTED, stored (5 records: 1 sensor reading, 1 occupancy prediction, 2 appliance readings, 1 anomaly event(s)); source=simulated
+  Predicted : Occupancy Occupied (probability 0.857, threshold 0.60) | Fan ANOMALY (score +0.176 >= threshold 0.144, event #1) | LED Normal (score -0.146 < threshold 0.143)
+...
+------------------------------------------------------------------------
+Submitted 7 | stored 7 (+0 confirmed only by duplicate) | rejected 0 | not confirmed 0
+Model results for stored readings: occupancy Occupied 7; 3 anomaly event(s) stored
+Next sequence for sim-room-01: 7
+All readings were synthetic (software simulator).
+```
+
+`Submitted` is what was sent; `HTTP 200 : ACCEPTED` means the API stored
+it; `Predicted` is the models' answer from the API response. A rejected
+reading shows `HTTP 4xx : REJECTED` and "Not stored".
+
+### Checking the database (read-only)
+
+```powershell
+.\venv\Scripts\python.exe -m simulator.verify --last 10
+```
+
+It prints the device record, the number of stored records per table,
+the sources and the last readings with their occupancy result and
+anomaly events, without changing the database. The same checks as SQL
+(for DB Browser for SQLite in read-only mode):
+
+```sql
+SELECT * FROM devices WHERE device_id = 'sim-room-01';
+
+SELECT source, COUNT(*), MAX(sequence) FROM sensor_readings
+WHERE device_id = 'sim-room-01' GROUP BY source;
+
+SELECT r.sequence, r.temperature, r.humidity, r.light, r.co2,
+       p.predicted_status, p.occupancy_probability
+FROM sensor_readings r
+JOIN occupancy_predictions p ON p.sensor_reading_id = r.id
+WHERE r.device_id = 'sim-room-01' ORDER BY r.sequence DESC LIMIT 10;
+
+SELECT r.sequence, a.appliance_name, a.state, a.power_w,
+       e.anomaly_score, e.threshold
+FROM anomaly_events e
+JOIN appliance_readings a ON a.id = e.appliance_reading_id
+JOIN sensor_readings r ON r.id = a.sensor_reading_id
+WHERE r.device_id = 'sim-room-01' ORDER BY r.sequence;
+```
+
+### Limitations
+
+- Synthetic readings only. No ESP32 firmware, physical sensors or real
+  appliance measurements exist.
+- One room, one device per run, Fan and LED only; no daylight model.
+- The scenario values are fixed (with optional small noise); they don't
+  model real physics or real appliance behaviour.
+- The anomaly models flag normal switching OFF and the first reading after
+  a fault (see Scenarios). The simulator reports this; it does not hide
+  it.
+- Anomaly history is per device and in memory in the backend: results
+  depend on the device's earlier readings and reset when the backend
+  restarts.
+- Reading the last sequence needs access to the backend's database file.
+- No history or alert endpoints and no dashboard view of stored data yet.
+
 ## Automated tests
 
 ```powershell
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 706 tests in about 2 minutes. The tests load
+The suite currently passes: 817 tests in about 2 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
