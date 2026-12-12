@@ -1,10 +1,12 @@
 
+import logging
 import math
 from pathlib import Path
 
 import joblib
 import pandas as pd
 
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -174,7 +176,11 @@ class OccupancyPredictionService:
         if 1 not in self.model.classes_:
             raise ValueError("Occupied class (1) not found.")
 
-        print("Occupancy prediction model loaded successfully.")
+        logger.info(
+            "Occupancy prediction model loaded: %s (threshold %.2f)",
+            MODEL_PATH.name,
+            self.threshold
+        )
 
     def predict(self, temperature, humidity, light, co2, humidity_ratio):
 

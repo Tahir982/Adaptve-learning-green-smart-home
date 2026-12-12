@@ -1,4 +1,5 @@
 
+import logging
 import math
 import numbers
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -232,7 +234,13 @@ class EnergyForecastingService:
         if list(self.model.feature_names_in_) != self.features:
             raise ValueError("Energy model feature mismatch.")
 
-        print("Energy forecasting model loaded successfully.")
+        logger.info(
+            "Energy forecasting model loaded: %s (%d features, "
+            "%s-minute horizon)",
+            MODEL_PATH.name,
+            len(self.features),
+            self.prediction_horizon_minutes
+        )
 
     def predict(self, input_values):
 

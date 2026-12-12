@@ -1,11 +1,13 @@
 ﻿from pathlib import Path
 from collections import deque
 from threading import Lock
+import logging
 import math
 
 import joblib
 import pandas as pd
 
+logger = logging.getLogger(__name__)
 
 # Project root directory
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -109,7 +111,9 @@ class AnomalyDetectionService:
 
             self.models[appliance] = model
 
-        print("Fan and LED anomaly models loaded successfully.")
+            logger.info(
+                "%s anomaly model loaded: %s", appliance, model_path.name
+            )
 
     def _load_thresholds(self):
 
@@ -147,7 +151,12 @@ class AnomalyDetectionService:
 
             self.thresholds[appliance] = threshold
 
-        print("Anomaly thresholds loaded successfully.")
+        logger.info(
+            "Anomaly thresholds loaded from %s: Fan %.4f, LED %.4f",
+            threshold_path.name,
+            self.thresholds["Fan"],
+            self.thresholds["LED"]
+        )
 
     def predict(self, appliance, power_w, state):
         """Score a live reading against, and then add it to, the shared

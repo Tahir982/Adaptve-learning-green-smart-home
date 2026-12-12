@@ -38,8 +38,9 @@ secrets.*
 *.pfx
 *.p12
 
-# Logs
+# Logs (including rotated backups such as backend.log.1)
 *.log
+*.log.[0-9]*
 logs/
 
 # Local databases (runtime data, recreated by the backend).

@@ -1,12 +1,17 @@
-﻿import math
+﻿import logging
+import math
+import re
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from backend.config import APP_VERSION, load_settings
+from backend.logging_config import setup_logging
 from backend.services.anomaly_service import AnomalyDetectionService
 from backend.services.occupancy_service import (
     OccupancyPredictionService,
@@ -14,18 +19,146 @@ from backend.services.occupancy_service import (
 )
 from backend.services.energy_service import EnergyForecastingService
 
+# Configuration and logging come first, so model loading is logged.
+settings = load_settings()
+setup_logging(settings)
+
+# Named explicitly (not __name__) so it is also a "backend" logger when
+# this file is run as a script (python -m backend.main).
+logger = logging.getLogger("backend.main")
+
+logger.info(
+    "Configuration loaded: environment=%s, log level=%s, log file=%s, "
+    "CORS origins=%s",
+    settings.environment,
+    settings.log_level,
+    settings.log_path if settings.log_to_file else "disabled",
+    ", ".join(settings.cors_origins)
+)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    logger.info(
+        "Backend started: %s %s (%s).",
+        settings.app_name, APP_VERSION, settings.environment
+    )
+    yield
+    logger.info("Backend shutting down.")
+
+
 app = FastAPI(
-    title="Adaptive Learning Green Smart Home API",
+    title=settings.app_name,
     description="Backend API for AI-based smart home monitoring.",
-    version="1.0.0"
+    version=APP_VERSION,
+    lifespan=lifespan
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5500"],
+    allow_origins=list(settings.cors_origins),
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"]
 )
+
+
+class UnhandledErrorMiddleware:
+    """Last resort for errors that no endpoint handled.
+
+    Logs the traceback once and returns exactly the response the
+    backend gave before Task 9 (Starlette's plain-text
+    "Internal Server Error", HTTP 500). The error is not re-raised, so
+    Uvicorn does not print the same traceback a second time.
+    Added after CORSMiddleware, so it is the outermost middleware and
+    the 500 response has no CORS headers, as before.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            logger.exception(
+                "Unhandled error on %s %s",
+                scope.get("method"),
+                scope.get("path")
+            )
+            if response_started:
+                # Too late to send an error response; let the server
+                # close the connection.
+                raise
+            await PlainTextResponse(
+                "Internal Server Error", status_code=500
+            )(scope, receive, send)
+
+
+app.add_middleware(UnhandledErrorMiddleware)
+
+
+def _fields_in_message(message, fields):
+    # Names of request fields that a validation message refers to.
+    # Only the names are returned, never the values in the message.
+    found = [
+        name for name, word in fields.items()
+        if re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])",
+            message,
+            re.IGNORECASE
+        )
+    ]
+    return ", ".join(found) if found else "not identified"
+
+
+def _bad_request(endpoint, error, fields):
+    # Expected rejection of an invalid input (HTTP 400). The client gets
+    # the full validation message as before. The log gets only the
+    # endpoint, the error category and the field names, because the
+    # message can contain the submitted sensor values.
+    logger.warning(
+        "Request rejected: %s (HTTP 400, service input validation; "
+        "fields: %s)",
+        endpoint,
+        _fields_in_message(str(error), fields)
+    )
+    return HTTPException(status_code=400, detail=str(error))
+
+
+# Field name -> word used for it in the services' validation messages
+OCCUPANCY_LOG_FIELDS = {
+    name: name
+    for name in ("Temperature", "Humidity", "Light", "CO2", "HumidityRatio")
+}
+ENERGY_LOG_FIELDS = {
+    name: name
+    for name in (
+        "energy_current", "energy_lag_1", "energy_lag_2", "energy_lag_3",
+        "energy_lag_6", "energy_rolling_mean_3", "energy_rolling_mean_6",
+        "time_sin", "time_cos", "next_day_of_week", "next_is_weekend"
+    )
+}
+ANOMALY_LOG_FIELDS = {"appliance": "appliance", "power_w": "power",
+                      "state": "state"}
+
+
+def _server_error(operation, detail):
+    # Call only inside an "except" block: logs the full traceback on the
+    # server, but the client receives only the fixed, generic detail.
+    logger.exception("%s failed with an unexpected error.", operation)
+    return HTTPException(status_code=500, detail=detail)
 
 
 def _json_safe(value):
@@ -41,18 +174,55 @@ def _json_safe(value):
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request, exc):
+async def validation_exception_handler(request: Request, exc):
     # Same 422 format as FastAPI's default handler, but safe for
     # non-finite inputs, which would otherwise crash the error response.
+    errors = exc.errors()
+    # Log the field and Pydantic's error type (e.g. greater_than_equal),
+    # never the error message or input, which contain submitted values.
+    logger.warning(
+        "Request rejected: %s %s (HTTP 422, request schema validation; "
+        "%d error(s); fields: %s)",
+        request.method,
+        request.url.path,
+        len(errors),
+        ", ".join(
+            "{} [{}]".format(
+                ".".join(str(part) for part in error.get("loc", ())),
+                error.get("type", "unknown")
+            )
+            for error in errors
+        )
+    )
     return JSONResponse(
         status_code=422,
-        content={"detail": _json_safe(jsonable_encoder(exc.errors()))}
+        content={"detail": _json_safe(jsonable_encoder(errors))}
     )
 
-# Load trained anomaly models and thresholds once
-anomaly_service = AnomalyDetectionService()
-occupancy_service = OccupancyPredictionService()
-energy_service = EnergyForecastingService() 
+
+def _load_service(description, factory):
+    try:
+        return factory()
+    except Exception:
+        logger.critical(
+            "Could not load the %s; the backend cannot start.",
+            description,
+            exc_info=True
+        )
+        raise
+
+
+# Load trained models and thresholds once
+anomaly_service = _load_service(
+    "anomaly detection models", AnomalyDetectionService
+)
+occupancy_service = _load_service(
+    "occupancy prediction model", OccupancyPredictionService
+)
+energy_service = _load_service(
+    "energy forecasting model", EnergyForecastingService
+)
+
 def _sensor_field(feature, description):
     # Range limits are documented in occupancy_service.SENSOR_VALID_RANGES
     low, high = SENSOR_VALID_RANGES[feature]
@@ -96,12 +266,13 @@ def predict_occupancy(request: OccupancyRequest):
         }
 
     except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
+        raise _bad_request(
+            "POST /api/occupancy/predict", error, OCCUPANCY_LOG_FIELDS
+        )
 
     except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Occupancy prediction failed."
+        raise _server_error(
+            "Occupancy prediction", "Occupancy prediction failed."
         )
 def _energy_field(description):
     # Energy cannot be negative; no upper limit (see energy_service.py)
@@ -149,15 +320,13 @@ def predict_energy(request: EnergyRequest):
         }
 
     except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
+        raise _bad_request(
+            "POST /api/energy/predict", error, ENERGY_LOG_FIELDS
         )
 
     except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Energy forecasting failed."
+        raise _server_error(
+            "Energy forecasting", "Energy forecasting failed."
         )
 class AnomalyRequest(BaseModel):
     appliance: str = Field(
@@ -185,7 +354,7 @@ def root():
     return {
         "project": "Adaptive Learning Green Smart Home",
         "message": "Backend API is running",
-        "version": "1.0.0"
+        "version": APP_VERSION
     }
 
 
@@ -221,15 +390,13 @@ def predict_anomaly(request: AnomalyRequest):
         }
 
     except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
+        raise _bad_request(
+            "POST /api/anomaly/predict", error, ANOMALY_LOG_FIELDS
         )
 
     except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Anomaly prediction failed."
+        raise _server_error(
+            "Anomaly prediction", "Anomaly prediction failed."
         )
 
 
@@ -251,15 +418,13 @@ def predict_anomaly_demo(request: AnomalyRequest):
         }
 
     except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
+        raise _bad_request(
+            "POST /api/anomaly/demo/predict", error, ANOMALY_LOG_FIELDS
         )
 
     except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Anomaly demonstration failed."
+        raise _server_error(
+            "Anomaly demonstration", "Anomaly demonstration failed."
         )
 
 
@@ -275,7 +440,18 @@ def reset_anomaly_history(appliance: str = None):
         }
 
     except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
+        raise _bad_request(
+            "POST /api/anomaly/reset", error, ANOMALY_LOG_FIELDS
         )
+    # Any other error is handled by UnhandledErrorMiddleware, which keeps
+    # this endpoint's original plain-text 500 response.
+
+
+if __name__ == "__main__":
+    # Optional way to start the backend with SMART_HOME_HOST and
+    # SMART_HOME_PORT:  python -m backend.main
+    # The README's uvicorn command still works and takes --host/--port.
+    import uvicorn
+
+    logger.info("Serving on http://%s:%d", settings.host, settings.port)
+    uvicorn.run(app, host=settings.host, port=settings.port)

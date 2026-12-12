@@ -22,7 +22,7 @@ dashboard:
   inputs** taken from the datasets, or chosen for the anomaly demo.
 - An anomaly demo endpoint that scores readings without touching the live
   anomaly history.
-- 262 automated tests (pytest).
+- 331 automated tests (pytest).
 
 **Not implemented:**
 
@@ -96,14 +96,17 @@ Adaptive_Learning_Green_Smart_Home/
 │       │               are from an earlier experiment and are not used)
 │       └── src/       numbered development scripts 01-19
 ├── backend/
-│   ├── main.py        FastAPI app: request models, endpoints, CORS
+│   ├── main.py        FastAPI app: request models, endpoints, CORS, error handling
+│   ├── config.py      runtime settings from SMART_HOME_* environment variables
+│   ├── logging_config.py  console and rotating file logging
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
 │   ├── js/app.js      calls the backend
 │   └── connection_test.html   simple /health check page
-├── tests/             pytest suite (262 tests)
+├── tests/             pytest suite (331 tests)
+├── logs/              backend.log, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
 ├── dataset/, documentation/   (empty)
 ├── pytest.ini
@@ -156,11 +159,21 @@ another version may fail to load them or give different predictions.
 
 ### 1. Start the backend
 
+Either of these two commands starts the backend at `http://127.0.0.1:8000`:
+
 ```powershell
 .\venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-- Wait for the three "loaded successfully" messages.
+```powershell
+.\venv\Scripts\python.exe -m backend.main
+```
+
+- The first command takes the host and port from `--host` and `--port`.
+  The second takes them from `SMART_HOME_HOST` and `SMART_HOME_PORT` (see
+  [Configuration](#configuration)).
+- Wait for the log line `Backend started: ...`. The model-loading lines
+  before it name each model file that was loaded.
 - Check it at <http://127.0.0.1:8000/health>.
 - Interactive API documentation is at <http://127.0.0.1:8000/docs>.
 
@@ -178,8 +191,9 @@ http://127.0.0.1:5500/dashboard/frontend/index.html
 ```
 
 **The address must start with exactly `http://127.0.0.1:5500`.** The
-backend only accepts browser requests from that origin (see the CORS
-setting in `backend/main.py`). These will **not** work:
+backend only accepts browser requests from that origin (the default of
+`SMART_HOME_CORS_ORIGINS`, see [Configuration](#configuration)). With the
+default settings, these will **not** work:
 
 - `http://localhost:5500/...`
 - opening `index.html` directly as a file;
@@ -197,6 +211,79 @@ Then open `http://127.0.0.1:5500/index.html`.
 On the dashboard, the **Test Occupancy Prediction**, **Test Energy Forecast**
 and **Run Anomaly Demo** buttons send fixed demonstration inputs to the
 backend.
+
+## Configuration
+
+The backend needs no configuration: every setting has a development
+default (`backend/config.py`). To change a setting, set an environment
+variable before starting the backend. No `.env` file is read, and no
+setting is a password or key.
+
+| Variable | Default | Allowed values |
+|---|---|---|
+| `SMART_HOME_APP_NAME` | `Adaptive Learning Green Smart Home API` | Any text (title in `/docs`) |
+| `SMART_HOME_ENV` | `development` | `development` or `production` (currently only recorded in the log) |
+| `SMART_HOME_HOST` | `127.0.0.1` | Used only by `python -m backend.main` |
+| `SMART_HOME_PORT` | `8000` | 1 to 65535. Used only by `python -m backend.main` |
+| `SMART_HOME_CORS_ORIGINS` | `http://127.0.0.1:5500` | Comma-separated origins such as `http://127.0.0.1:5500`. No `*`, paths or user names |
+| `SMART_HOME_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `SMART_HOME_LOG_DIR` | `logs` | A folder; relative paths are inside the project folder. Created if missing |
+| `SMART_HOME_LOG_FILE` | `backend.log` | A file name only, without a folder |
+| `SMART_HOME_LOG_TO_FILE` | `true` | `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` |
+
+An invalid value stops the backend at startup with a `ConfigError` that
+names the variable. An empty value uses the default.
+
+PowerShell examples. A variable set this way applies to the current
+PowerShell window only:
+
+```powershell
+$env:SMART_HOME_LOG_LEVEL = "DEBUG"
+```
+
+```powershell
+$env:SMART_HOME_PORT = "8001"; .\venv\Scripts\python.exe -m backend.main
+```
+
+```powershell
+$env:SMART_HOME_CORS_ORIGINS = "http://127.0.0.1:5500,http://localhost:5500"
+```
+
+To go back to the default for a setting:
+
+```powershell
+Remove-Item Env:SMART_HOME_LOG_LEVEL
+```
+
+If you change the port, the dashboard's `API_BASE_URL` in
+`dashboard/frontend/js/app.js` still points to port 8000.
+
+## Logging
+
+- The backend logs to the console and to `logs/backend.log` (by default).
+  Each line has a timestamp, level, logger name and message, for example:
+  `2026-12-12 12:23:13 | INFO     | backend.main | Backend started: ...`
+- The log file rotates at 5 MB. The 3 most recent old files are kept as
+  `backend.log.1` to `backend.log.3`; older ones are deleted.
+- `logs/` and all log files are excluded from Git by `.gitignore`.
+- To turn off the log file and log to the console only:
+
+  ```powershell
+  $env:SMART_HOME_LOG_TO_FILE = "false"
+  ```
+
+- What is logged: settings at startup, each model file loaded, startup and
+  shutdown, rejected requests (400 and 422), and unexpected errors with
+  their full traceback.
+- Rejected requests are logged with the endpoint, the kind of error and the
+  field names only. The submitted values are not logged; the client still
+  receives the full validation message.
+- The automated tests turn off the log file (`tests/conftest.py`), so a
+  test run does not write to `logs/`.
+- Limitations: the log file is meant for one backend process (do not run
+  several Uvicorn workers with it). Uvicorn's own request lines
+  (`"POST /api/... HTTP/1.1" 200`) are printed to the console only, not to
+  the log file, and include query strings such as `?appliance=Fan`.
 
 ## API endpoints
 
@@ -217,7 +304,10 @@ Status codes:
   out of range).
 - **400:** valid fields that are inconsistent with each other, or rejected by
   the service.
-- **500:** an unexpected server error.
+- **500:** an unexpected server error. The prediction endpoints return a
+  fixed JSON message such as `{"detail": "Occupancy prediction failed."}`;
+  any other unexpected error returns the plain text `Internal Server Error`.
+  Details are written to the server log only.
 
 Example (the dashboard's occupancy demo input):
 
@@ -231,7 +321,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/occupancy/predict 
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 262 tests in about 1 minute. The tests load
+The suite currently passes: 331 tests in about 1 minute. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
