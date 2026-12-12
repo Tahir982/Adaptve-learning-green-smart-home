@@ -102,6 +102,25 @@ def humidity_ratio_bounds(temperature_c, relative_humidity):
     )
 
 
+# Pressure assumed when the server derives HumidityRatio for telemetry
+# (standard sea-level pressure; ~101.3 kPa reproduces the UCI data, see
+# above). Lies inside PRESSURE_RANGE_PA, so the result always passes
+# the consistency check in validate_occupancy_inputs().
+STANDARD_PRESSURE_PA = 101325.0
+
+
+def humidity_ratio(temperature_c, relative_humidity,
+                   pressure_pa=STANDARD_PRESSURE_PA):
+    """HumidityRatio (kg water vapour / kg dry air) from temperature and
+    relative humidity, with the same Buck (1981) formula and constant
+    used by humidity_ratio_bounds()."""
+    vapour_pressure = (
+        relative_humidity / 100.0
+        * saturation_vapour_pressure_pa(temperature_c)
+    )
+    return 0.621945 * vapour_pressure / (pressure_pa - vapour_pressure)
+
+
 def validate_occupancy_inputs(input_values):
     """Return the inputs as floats, or raise ValueError.
 

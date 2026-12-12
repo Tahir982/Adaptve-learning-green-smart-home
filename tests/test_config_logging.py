@@ -590,6 +590,8 @@ def test_routes_and_methods_unchanged():
         ("/api/anomaly/predict", ("POST",)),
         ("/api/anomaly/demo/predict", ("POST",)),
         ("/api/anomaly/reset", ("POST",)),
+        # Added in Task 11 (all routes above are unchanged)
+        ("/api/v1/telemetry", ("POST",)),
     }
 
 

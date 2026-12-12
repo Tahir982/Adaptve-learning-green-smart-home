@@ -6,7 +6,9 @@ variable (prefix SMART_HOME_). Values are validated when they are
 loaded: an invalid value stops the backend at startup with a clear
 ConfigError instead of failing later.
 
-No .env file is read and no secrets are configured here.
+No .env file is read. The only secrets are the optional telemetry
+device keys (SMART_HOME_DEVICE_API_KEY, SMART_HOME_SIMULATOR_API_KEY):
+they have no default, are never logged and are hidden from repr().
 
 Model file locations and model thresholds are deliberately NOT
 configurable: they belong to the trained artifacts and stay in the
@@ -14,7 +16,7 @@ service modules (backend/services/*.py).
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,7 +48,18 @@ DEFAULTS = {
     # project root. The file is created at application startup, never
     # by importing a module.
     "DB_PATH": "data/smart_home.db",
+    # Telemetry keys (secrets). No default: if neither is set, the
+    # telemetry endpoint refuses every request (fails closed).
+    # The key a request authenticates with decides its source:
+    # DEVICE_API_KEY -> "esp32", SIMULATOR_API_KEY -> "simulated".
+    "DEVICE_API_KEY": "",
+    "SIMULATOR_API_KEY": "",
 }
+
+# Telemetry keys: long enough not to be guessed, and limited to
+# characters that are safe in an HTTP header.
+MIN_API_KEY_LENGTH = 16
+MAX_API_KEY_LENGTH = 256
 
 _TRUE = ("1", "true", "yes", "on")
 _FALSE = ("0", "false", "no", "off")
@@ -68,6 +81,10 @@ class Settings:
     log_file: str
     log_to_file: bool
     db_path: Path
+    # Secrets: excluded from repr() so they cannot leak into logs or
+    # tracebacks that print the settings.
+    device_api_key: str = field(default=None, repr=False)
+    simulator_api_key: str = field(default=None, repr=False)
 
     @property
     def log_path(self):
@@ -204,6 +221,36 @@ def _parse_db_path(value):
     return path
 
 
+def _parse_api_key(name, value):
+    # Error messages never include the key itself.
+    if value == "":
+        return None
+    if not MIN_API_KEY_LENGTH <= len(value) <= MAX_API_KEY_LENGTH:
+        raise ConfigError(
+            f"{ENV_PREFIX}{name} must be {MIN_API_KEY_LENGTH} to "
+            f"{MAX_API_KEY_LENGTH} characters long."
+        )
+    if any(not 33 <= ord(char) <= 126 for char in value):
+        raise ConfigError(
+            f"{ENV_PREFIX}{name} may contain only printable ASCII "
+            "characters without spaces."
+        )
+    return value
+
+
+def _parse_api_keys(env):
+    device_key = _parse_api_key("DEVICE_API_KEY", _raw(env, "DEVICE_API_KEY"))
+    simulator_key = _parse_api_key(
+        "SIMULATOR_API_KEY", _raw(env, "SIMULATOR_API_KEY")
+    )
+    if device_key is not None and device_key == simulator_key:
+        raise ConfigError(
+            f"{ENV_PREFIX}DEVICE_API_KEY and {ENV_PREFIX}SIMULATOR_API_KEY "
+            "must be different, so the source of a submission is known."
+        )
+    return device_key, simulator_key
+
+
 def load_settings(env=None):
     """Build validated Settings from environment variables.
 
@@ -213,6 +260,7 @@ def load_settings(env=None):
         env = os.environ
 
     app_name = _raw(env, "APP_NAME")
+    device_api_key, simulator_api_key = _parse_api_keys(env)
 
     return Settings(
         app_name=app_name,
@@ -229,4 +277,6 @@ def load_settings(env=None):
         log_file=_parse_log_file(_raw(env, "LOG_FILE")),
         log_to_file=_parse_bool("LOG_TO_FILE", _raw(env, "LOG_TO_FILE")),
         db_path=_parse_db_path(_raw(env, "DB_PATH")),
+        device_api_key=device_api_key,
+        simulator_api_key=simulator_api_key,
     )

@@ -24,9 +24,14 @@ dashboard:
   anomaly history.
 - A SQLite database foundation: schema for devices, readings, predictions,
   anomaly events, energy and system events, created at startup (see
-  [Database](#database)). **It is storage infrastructure only: nothing
-  writes data to it yet.**
-- 492 automated tests (pytest).
+  [Database](#database)).
+- An authenticated telemetry endpoint, `POST /api/v1/telemetry` (see
+  [Telemetry](#telemetry-post-apiv1telemetry)). It accepts one reading
+  (environment, Fan and LED) from a device that has a key, runs the
+  occupancy and anomaly models, and stores the reading and the results in
+  the database. **It has only been exercised by automated tests and manual
+  requests; no ESP32 or simulator sends to it yet.**
+- 706 automated tests (pytest).
 
 **Not implemented:**
 
@@ -34,10 +39,10 @@ dashboard:
   or relay control. `hardware/esp32/` and `hardware/circuit_simulation/` are
   empty.
 - **Live sensor data.** The dashboard demonstrations use fixed inputs, not
-  live readings.
-- **Telemetry ingestion and history.** There is no endpoint that receives
-  device readings, predictions are not saved, and the dashboard shows no
-  stored history or alerts. The database tables exist for this future work.
+  live readings. No device or simulator sends telemetry yet.
+- **History and alerts.** Telemetry is stored, but there is no endpoint to
+  read stored readings, predictions or anomaly events, and the dashboard
+  shows no history or alerts.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -68,13 +73,14 @@ dashboard:
   - The "Light" feature dominates the model: a rule of "Light > 300 lux"
     scores higher on both test files.
   - Performance in a real home is not verified.
-- **Clients must calculate inputs themselves.**
+- **Clients must calculate inputs themselves** (prediction endpoints).
   - Occupancy: the client sends the humidity ratio, which the backend only
-    checks for consistency.
+    checks for consistency. (The telemetry endpoint calculates it itself.)
   - Energy: the client sends all 11 lag, rolling and time features.
-- **Live anomaly history is per process.** It is held in memory, is lost on
-  restart, and doesn't separate devices. The reset endpoint has no
-  authentication.
+- **Anomaly history is in memory, per process.** It is lost on restart.
+  The prediction endpoint `/api/anomaly/predict` uses one shared history
+  for all callers, and its reset endpoint has no authentication. Telemetry
+  keeps a separate history for each device.
 - **Single-machine use only.** The backend accepts browser requests only
   from `http://127.0.0.1:5500` (see Dashboard below).
 - **Internet for cosmetics.** The dashboard loads Bootstrap CSS and the Inter
@@ -107,13 +113,15 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── config.py      runtime settings from SMART_HOME_* environment variables
 │   ├── logging_config.py  console and rotating file logging
 │   ├── database.py    SQLite connections, transactions and schema
-│   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py
+│   ├── api/telemetry_schemas.py   telemetry request and response models
+│   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
+│                      telemetry_service.py (authentication, AI and storage)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
 │   ├── js/app.js      calls the backend
 │   └── connection_test.html   simple /health check page
-├── tests/             pytest suite (492 tests)
+├── tests/             pytest suite (706 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -140,7 +148,10 @@ Services (backend/services/*.py)
 Trained model files (ai_models/*/models/*.pkl), loaded once at startup
 
 SQLite database (backend/database.py, data/smart_home.db)
-   created/upgraded at startup; not yet used by any endpoint
+   created/upgraded at startup; written by POST /api/v1/telemetry only
+
+Device or simulator (future)  --X-Device-Key-->  POST /api/v1/telemetry
+   -> occupancy model + anomaly models (existing services) -> SQLite
 ```
 
 ## Setup (Windows, PowerShell)
@@ -228,8 +239,9 @@ backend.
 
 The backend needs no configuration: every setting has a development
 default (`backend/config.py`). To change a setting, set an environment
-variable before starting the backend. No `.env` file is read, and no
-setting is a password or key.
+variable before starting the backend. No `.env` file is read. The only
+secrets are the two telemetry keys; they have no default (see
+[Telemetry](#telemetry-post-apiv1telemetry)).
 
 | Variable | Default | Allowed values |
 |---|---|---|
@@ -243,6 +255,8 @@ setting is a password or key.
 | `SMART_HOME_LOG_FILE` | `backend.log` | A file name only, without a folder |
 | `SMART_HOME_LOG_TO_FILE` | `true` | `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` |
 | `SMART_HOME_DB_PATH` | `data/smart_home.db` | A database file path, relative to the project folder or absolute. Not a folder, `:memory:` or a `file:` URI |
+| `SMART_HOME_DEVICE_API_KEY` | none | Secret key for ESP32 devices: 16 to 256 printable ASCII characters, no spaces |
+| `SMART_HOME_SIMULATOR_API_KEY` | none | Secret key for the software simulator; same rules, and must differ from the device key |
 
 An invalid value stops the backend at startup with a `ConfigError` that
 names the variable. An empty value uses the default.
@@ -286,8 +300,10 @@ If you change the port, the dashboard's `API_BASE_URL` in
   ```
 
 - What is logged: settings at startup, each model file loaded, startup and
-  shutdown, rejected requests (400 and 422), and unexpected errors with
-  their full traceback.
+  shutdown, rejected requests (400, 401, 403, 409, 422, 503), unexpected
+  errors with their full traceback, and one line per stored telemetry
+  submission (device, sequence, source, occupancy status, number of
+  anomalies; no sensor values). Device keys are never logged.
 - Rejected requests are logged with the endpoint, the kind of error and the
   field names only. The submitted values are not logged; the client still
   receives the full validation message.
@@ -300,10 +316,10 @@ If you change the port, the dashboard's `API_BASE_URL` in
 
 ## Database
 
-**Status:** the storage infrastructure exists, but nothing writes to it
-yet. Telemetry ingestion (`POST /api/v1/telemetry`), history and alert
-endpoints, and dashboard history are not implemented. The prediction
-endpoints work exactly as before and do not read or write the database.
+**Status:** only `POST /api/v1/telemetry` writes to the database. History
+and alert endpoints, and dashboard history, are not implemented. The
+prediction endpoints work exactly as before and do not read or write the
+database.
 
 ### Architecture
 
@@ -381,7 +397,8 @@ this file: they use temporary databases that are deleted afterwards.
 
 ### Current limitations
 
-- No endpoint writes or reads data yet (see Status above).
+- Only telemetry writes data; no endpoint reads it yet (see Status above).
+  `energy_readings`, `energy_forecasts` and `system_events` stay empty.
 - SQLite stores the number NaN as "missing" (NULL). Required columns
   reject it, but in optional sensor columns the application must reject
   NaN before saving (the existing validators already do).
@@ -400,7 +417,8 @@ this file: they use temporary databases that are deleted afterwards.
 | POST | `/api/energy/predict` | Energy forecast for the next 10 minutes. Body: `energy_current`, `energy_lag_1`, `energy_lag_2`, `energy_lag_3`, `energy_lag_6`, `energy_rolling_mean_3`, `energy_rolling_mean_6`, `time_sin`, `time_cos`, `next_day_of_week`, `next_is_weekend` |
 | POST | `/api/anomaly/predict` | Live anomaly check. Body: `appliance` (`"Fan"` or `"LED"`), `power_w`, `state` (0/1). Updates the live per-appliance history |
 | POST | `/api/anomaly/demo/predict` | Same scoring with an empty history. Never reads or changes the live history. Used by the dashboard |
-| POST | `/api/anomaly/reset?appliance=Fan` | Clears live history for one appliance, or all if `appliance` is omitted |
+| POST | `/api/anomaly/reset?appliance=Fan` | Clears live history for one appliance, or all if `appliance` is omitted. Does not clear telemetry device histories |
+| POST | `/api/v1/telemetry` | Authenticated device telemetry; see [Telemetry](#telemetry-post-apiv1telemetry). Its responses differ from the endpoints above |
 
 Status codes:
 
@@ -420,13 +438,238 @@ Example (the dashboard's occupancy demo input):
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/occupancy/predict -ContentType 'application/json' -Body '{"temperature":21.76,"humidity":31.1333333333333,"light":437.333333333333,"co2":1029.66666666667,"humidity_ratio":0.00502101089021385}'
 ```
 
+## Telemetry: `POST /api/v1/telemetry`
+
+### Three different things
+
+| | What it is | Status |
+|---|---|---|
+| Dataset demonstrations | The dashboard sends fixed inputs from the datasets to the prediction endpoints. Nothing is stored | Working |
+| Authenticated telemetry | A client with a key sends one reading to `/api/v1/telemetry`; it is scored and stored | Implemented and tested with automated requests only |
+| ESP32 hardware integration | Firmware that reads real sensors and sends telemetry | **Not started**: no hardware, firmware or simulator exists yet |
+
+### Authentication setup
+
+Each request needs the header `X-Device-Key`. The backend accepts two
+keys, set as environment variables before it starts. **The key that
+matches decides the source of the reading; the client cannot choose it.**
+
+| Key | Source stored | Device type on registration |
+|---|---|---|
+| `SMART_HOME_DEVICE_API_KEY` | `esp32` | `esp32` |
+| `SMART_HOME_SIMULATOR_API_KEY` | `simulated` | `simulator` |
+
+- If neither key is set, the endpoint refuses every request with HTTP 503
+  (it fails closed; authentication is never switched off).
+- Keys are compared in constant time and are never logged, returned or
+  shown in the settings' `repr()`.
+- The source `dataset` cannot be submitted through this endpoint.
+- One shared key per kind of client (suitable for this single-device
+  prototype); there are no per-device keys or user accounts.
+
+Create a random key and start the backend (PowerShell, current window
+only). Keep the key out of Git and out of screenshots:
+
+```powershell
+$env:SMART_HOME_DEVICE_API_KEY = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+```powershell
+$env:SMART_HOME_SIMULATOR_API_KEY = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+```powershell
+.\venv\Scripts\python.exe -m backend.main
+```
+
+### Request
+
+```json
+{
+  "device_id": "esp32-room-01",
+  "sequence": 42,
+  "timestamp": "2026-12-12T10:15:00+05:00",
+  "environment": {"temperature": 21.76, "humidity": 31.13, "light": 437.3, "co2": 1029.7},
+  "appliances": {
+    "Fan": {"state": 1, "power_w": 85.0},
+    "LED": {"state": 1, "power_w": 15.0}
+  }
+}
+```
+
+| Field | Rules |
+|---|---|
+| `device_id` | 1 to 64 characters: letters, digits, `-`, `_`, `.`; starts with a letter or digit |
+| `sequence` | Integer ≥ 0. Must be **greater** than the device's last accepted sequence (see [Sequence numbers](#sequence-numbers)) |
+| `timestamp` | Optional. ISO-8601 text **with a time zone** (`Z` or `+05:00`); stored in UTC. Not before 2020 and not more than 5 minutes in the future |
+| `environment` | All four required: temperature −40 to 80 °C, humidity 0 to 100 %, light 0 to 65,535 lux, CO2 0 to 10,000 ppm (the occupancy service's ranges) |
+| `appliances` | Both `Fan` and `LED` required. `state` 0 or 1; `power_w` 0 to 250 W (Fan) or 0 to 100 W (LED) (the anomaly service's limits) |
+
+Numbers must be JSON numbers (not text, `true`/`false`, NaN or infinity).
+Any other field, including `source`, `device_type` and `humidity_ratio`,
+is rejected.
+
+Example request (the dashboard's demo readings; set
+`$env:SMART_HOME_DEVICE_API_KEY` first, as above):
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/telemetry -Headers @{ 'X-Device-Key' = $env:SMART_HOME_DEVICE_API_KEY } -ContentType 'application/json' -Body '{"device_id":"esp32-room-01","sequence":1,"timestamp":"2026-12-12T10:15:00+05:00","environment":{"temperature":21.76,"humidity":31.1333333333333,"light":437.333333333333,"co2":1029.66666666667},"appliances":{"Fan":{"state":1,"power_w":85.0},"LED":{"state":1,"power_w":15.0}}}'
+```
+
+### Response (HTTP 200)
+
+```json
+{
+  "success": true,
+  "device_id": "esp32-room-01",
+  "sequence": 1,
+  "source": "esp32",
+  "received_at": "2026-12-12T07:53:17.697Z",
+  "device_timestamp": "2026-12-12T05:15:00.000Z",
+  "occupancy": {"status": "Occupied", "occupancy_probability": 0.9833333333333333,
+                "threshold": 0.6, "confidence_percentage": 98.33,
+                "humidity_ratio": 0.005019769407221714,
+                "model_name": "occupancy_random_forest.pkl"},
+  "appliances": {
+    "Fan": {"appliance": "Fan", "state": 1, "power_w": 85.0,
+            "anomaly_score": 0.19430900059564493, "threshold": 0.14393453458655026,
+            "status": "Anomaly", "is_anomaly": true, "anomaly_event_id": 1},
+    "LED": {"appliance": "LED", "state": 1, "power_w": 15.0,
+            "anomaly_score": 0.13115959374338348, "threshold": 0.14318602448690732,
+            "status": "Normal", "is_anomaly": false, "anomaly_event_id": null}
+  },
+  "records_persisted": {"devices_registered": 1, "sensor_readings": 1,
+                        "occupancy_predictions": 1, "appliance_readings": 2,
+                        "anomaly_events": 1, "total": 6}
+}
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | Processed and stored |
+| 401 | Missing or wrong `X-Device-Key` (checked before the body) |
+| 403 | The `device_id` is already registered with the other device type (an ESP32 ID used with the simulator key, or the reverse) |
+| 409 | The sequence is not greater than the device's last accepted sequence: equal (`already been processed`) or lower (`must be greater than the last accepted sequence`) |
+| 422 | Invalid body: missing field, wrong type, out of range, NaN or infinity, unknown field, invalid timestamp |
+| 503 | No telemetry key is configured on the server |
+| 500 | Unexpected error: `{"detail": "Telemetry processing failed."}`; nothing is stored |
+
+### Processing flow
+
+1. **Authentication:** `X-Device-Key` decides the source (`esp32` or
+   `simulated`).
+2. **Validation** of the whole body (HTTP 422 before anything else runs).
+3. **Checks** (read-only): the device isn't registered with the other
+   type, and the sequence is greater than the device's last accepted
+   sequence. Otherwise the request gets 409 here, **before any model
+   runs**.
+4. **AI modules** (the existing services, unchanged):
+   - Occupancy: the server calculates `HumidityRatio` from temperature and
+     humidity, with the same Buck formula the occupancy service uses for
+     its consistency check, at standard pressure (101,325 Pa). A client
+     value is never accepted. The Random Forest runs with the same feature
+     order and threshold 0.60. Against the UCI training file, the
+     calculated ratio is within 0.03 % of the dataset value.
+   - Anomaly: Fan and LED are scored by the existing Isolation Forest
+     models and thresholds, using **this device's own history** (see
+     below). The demo method is not used.
+   - Energy: the energy model is **not** used. It forecasts whole-house UCI
+     energy and says nothing about Fan or LED energy.
+5. **Storage, in one transaction:** register the device or update its
+   `last_seen_at`, then store the sensor reading, the occupancy prediction,
+   the Fan and LED readings, and one `anomaly_events` row for each
+   appliance with status Anomaly. Normal readings create no event.
+6. **Only after the transaction succeeds** is the device's anomaly history
+   updated.
+
+If anything fails, the whole submission is rolled back: no device,
+reading, prediction or event is kept, `last_seen_at` is unchanged, and the
+anomaly history is unchanged. The same sequence can then be sent again.
+
+### Device registration
+
+- An unknown `device_id` sent with a valid key is registered automatically,
+  with the type that belongs to the key (`esp32` or `simulator`) and a name
+  such as `ESP32 device esp32-room-01`.
+- A known device is never registered twice. Its name, type and creation
+  time are kept; only `last_seen_at` is updated, after each successful
+  submission. A duplicate or failed submission does not update it.
+- `status` stays `unknown`: there is no online/offline detection yet.
+
+### Sequence numbers
+
+**Policy:** for each device, a submission is accepted only if its
+`sequence` is **strictly greater** than the highest sequence already
+stored for that device.
+
+| Example | Result |
+|---|---|
+| 10, then 11 | Both accepted |
+| 11, then 12 | Both accepted |
+| 10, then 15 | Both accepted (gaps are allowed, for example after lost messages) |
+| 11, then 10 | 10 rejected: 409, `must be greater than the last accepted sequence` |
+| 11, then 11 | Second rejected: 409, `already been processed` |
+| 10, 15, then 12 | 12 rejected: a skipped number cannot be filled in later |
+
+- **Only stored telemetry counts.** The last accepted sequence is read from
+  the database. A submission that fails (HTTP 500) stores nothing, so it
+  doesn't move the counter, and the same sequence can be sent again.
+- **A rejected submission changes nothing:** it runs no model, stores no
+  record, doesn't update `last_seen_at` and doesn't change the anomaly
+  history.
+- **Each device has its own counter.** The same number from different
+  devices is fine.
+- **Concurrency:** submissions from one device are processed one at a
+  time, and the check is repeated inside the database write transaction,
+  so simultaneous requests can't get around it. When several arrive
+  together, whichever is processed first wins; a lower one that was
+  waiting is then rejected.
+- The database's unique `(device_id, sequence)` index still rejects any
+  duplicate as a last line of defence.
+- **Late messages are lost.** A message that arrives after a newer one
+  (for example a retry delayed by the network) is rejected, not stored.
+  This keeps each device's anomaly history in the order the device sent
+  its readings.
+
+**ESP32 firmware requirement:** the firmware must keep its sequence
+counter across reboots and power loss (for example in ESP32 non-volatile
+storage, NVS), and increase it for every new reading. A device that
+restarts its counter at 0 is rejected with 409 for every reading until it
+passes its old highest number. A retry of a reading that failed must reuse
+its sequence number; a retry of a reading that got 200 is not needed. To
+start again from 0, the device needs a new `device_id`.
+
+### Anomaly history per device
+
+- Each device has its own Fan and LED history (last power, last state and
+  the last 5 ON readings), so devices never affect each other.
+- It is separate from the shared history used by `/api/anomaly/predict`;
+  neither changes the other. `/api/anomaly/reset` does not clear it, and
+  the demo endpoint never touches it.
+- It is held in memory: after a backend restart, each device's next
+  reading is scored as its first.
+
+### Current limitations
+
+- No ESP32 firmware or simulator exists; the endpoint has only been
+  exercised by automated tests and manual requests.
+- Use HTTPS (or a trusted local network) when a real device sends the key:
+  the backend itself serves plain HTTP.
+- One key per kind of client, no key rotation, no per-device keys and no
+  rate limiting.
+- Every detected anomaly is stored with severity `warning`; there is no
+  severity model.
+- The device's own timestamp is stored as sent (converted to UTC); the
+  backend cannot verify that the device clock is right.
+- History is not read back after a restart (see above).
+
 ## Automated tests
 
 ```powershell
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 492 tests in about 1.5 minutes. The tests load
+The suite currently passes: 706 tests in about 2 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

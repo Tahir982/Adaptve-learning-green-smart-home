@@ -3,13 +3,19 @@ import math
 import re
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from backend.api.telemetry_schemas import (
+    TelemetryRequest,
+    TelemetryResponse
+)
 from backend.config import APP_VERSION, load_settings
 from backend.database import initialize_database
 from backend.logging_config import setup_logging
@@ -19,6 +25,11 @@ from backend.services.occupancy_service import (
     SENSOR_VALID_RANGES
 )
 from backend.services.energy_service import EnergyForecastingService
+from backend.services.telemetry_service import (
+    TelemetryError,
+    TelemetryService,
+    authenticate
+)
 
 # Configuration and logging come first, so model loading is logged.
 settings = load_settings()
@@ -238,6 +249,8 @@ occupancy_service = _load_service(
 energy_service = _load_service(
     "energy forecasting model", EnergyForecastingService
 )
+# Uses the services above; the energy model is deliberately not used
+telemetry_service = TelemetryService(occupancy_service, anomaly_service)
 
 def _sensor_field(feature, description):
     # Range limits are documented in occupancy_service.SENSOR_VALID_RANGES
@@ -461,6 +474,65 @@ def reset_anomaly_history(appliance: str = None):
         )
     # Any other error is handled by UnhandledErrorMiddleware, which keeps
     # this endpoint's original plain-text 500 response.
+
+
+# ------------------------------------------------------------------
+# Telemetry (ESP32 or software simulator)
+# ------------------------------------------------------------------
+
+TELEMETRY_ENDPOINT = "POST /api/v1/telemetry"
+
+
+def _telemetry_rejected(error):
+    # Never logs the key, the request body or sensor values
+    log = logger.error if error.status_code >= 500 else logger.warning
+    log("Request rejected: %s (HTTP %d, %s)", TELEMETRY_ENDPOINT,
+        error.status_code, type(error).__name__)
+    return HTTPException(status_code=error.status_code, detail=error.detail)
+
+
+def authenticate_device(
+    x_device_key: Optional[str] = Header(
+        default=None,
+        alias="X-Device-Key",
+        description="Device or simulator key (SMART_HOME_DEVICE_API_KEY "
+                    "or SMART_HOME_SIMULATOR_API_KEY)"
+    )
+):
+    """Return the source ("esp32" or "simulated") for the request's key.
+    Runs before the request body is validated, so an unauthenticated
+    client learns nothing about the body rules."""
+    try:
+        return authenticate(x_device_key, settings)
+    except TelemetryError as error:
+        raise _telemetry_rejected(error)
+
+
+@app.post("/api/v1/telemetry", response_model=TelemetryResponse)
+def ingest_telemetry(
+    payload: TelemetryRequest,
+    source: str = Depends(authenticate_device)
+):
+    try:
+        return telemetry_service.process(payload, source, settings.db_path)
+
+    except TelemetryError as error:
+        raise _telemetry_rejected(error)
+
+    except ValueError:
+        # A service rule rejected a value the request model allowed
+        logger.warning(
+            "Request rejected: %s (HTTP 422, service input validation)",
+            TELEMETRY_ENDPOINT
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="Telemetry values were rejected by the prediction "
+                   "services."
+        )
+
+    except Exception:
+        raise _server_error("Telemetry processing", "Telemetry processing failed.")
 
 
 if __name__ == "__main__":

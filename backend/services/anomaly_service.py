@@ -48,6 +48,25 @@ def _new_history():
     }
 
 
+def _apply_reading(appliance_history, power_w, state):
+    """Add a scored reading to a history (in place)."""
+    appliance_history["previous_power"] = power_w
+    appliance_history["previous_state"] = state
+    appliance_history["recent_on_power"].append(
+        power_w if state == 1 else None
+    )
+
+
+def _copy_history(appliance_history):
+    return {
+        "previous_power": appliance_history["previous_power"],
+        "previous_state": appliance_history["previous_state"],
+        "recent_on_power": deque(
+            appliance_history["recent_on_power"], maxlen=5
+        )
+    }
+
+
 class AnomalyDetectionService:
 
     def __init__(self, max_power_w=None):
@@ -83,6 +102,9 @@ class AnomalyDetectionService:
             "Fan": _new_history(),
             "LED": _new_history()
         }
+
+        # Telemetry: device_id -> {"Fan": history, "LED": history}
+        self.device_history = {}
 
         self.lock = Lock()
 
@@ -173,14 +195,81 @@ class AnomalyDetectionService:
             )
 
             # Update history after successful prediction
-            appliance_history["previous_power"] = power_w
-            appliance_history["previous_state"] = state
-
-            appliance_history["recent_on_power"].append(
-                power_w if state == 1 else None
-            )
+            _apply_reading(appliance_history, power_w, state)
 
             return result
+
+    # --------------------------------------------------------------
+    # Device-specific history (telemetry)
+    #
+    # Separate from self.history, which /api/anomaly/predict and
+    # /api/anomaly/reset use and which is unchanged. Each device has its
+    # own Fan/LED history, so devices never influence each other.
+    #
+    # Two steps, so the caller can store results in the database first:
+    #   1. score_device_readings() scores readings against a COPY of the
+    #      device's history and returns the would-be new history;
+    #   2. commit_device_history() makes it current, only after the
+    #      database transaction has succeeded.
+    # If the database write fails, step 2 is skipped and the history
+    # stays exactly as it was. The caller must serialize steps 1-2 per
+    # device (the telemetry service holds a per-device lock).
+    # --------------------------------------------------------------
+
+    def score_device_readings(self, device_id, readings):
+        """Score {appliance: (power_w, state)} for one device without
+        changing any stored history.
+
+        Returns (results, new_history): results per appliance (same
+        format as predict()), and the history to pass to
+        commit_device_history() once the results have been saved.
+        """
+        validated = {
+            appliance: self._validate_reading(appliance, power_w, state)
+            for appliance, (power_w, state) in readings.items()
+        }
+
+        with self.lock:
+            current = self.device_history.get(device_id)
+            new_history = {
+                appliance: (
+                    _copy_history(current[appliance])
+                    if current is not None else _new_history()
+                )
+                for appliance in ["Fan", "LED"]
+            }
+
+        results = {}
+        for appliance, (power_w, state) in validated.items():
+            results[appliance] = self._score_reading(
+                appliance, power_w, state, new_history[appliance]
+            )
+            _apply_reading(new_history[appliance], power_w, state)
+
+        return results, new_history
+
+    def commit_device_history(self, device_id, new_history):
+        with self.lock:
+            self.device_history[device_id] = new_history
+
+    def device_history_snapshot(self, device_id):
+        """Copy of a device's history (None if the device has none)."""
+        with self.lock:
+            current = self.device_history.get(device_id)
+            if current is None:
+                return None
+            return {
+                appliance: _copy_history(history)
+                for appliance, history in current.items()
+            }
+
+    def clear_device_history(self, device_id=None):
+        """Forget one device's history, or every device's."""
+        with self.lock:
+            if device_id is None:
+                self.device_history.clear()
+            else:
+                self.device_history.pop(device_id, None)
 
     def predict_isolated(self, appliance, power_w, state):
         """Score one demonstration reading with a fresh, empty history.
