@@ -41,6 +41,10 @@ from backend.api.history_schemas import (
     HistoryQuery,
     OccupancyHistoryResponse
 )
+from backend.api.recommendation_schemas import (
+    RecommendationQuery,
+    RecommendationResponse
+)
 from backend.api.telemetry_schemas import (
     TelemetryRequest,
     TelemetryResponse
@@ -48,7 +52,8 @@ from backend.api.telemetry_schemas import (
 from backend.config import APP_VERSION, load_settings
 from backend.database import initialize_database, utc_timestamp
 from backend.services import (
-    alert_service, energy_monitoring_service, history_service
+    alert_service, energy_monitoring_service, history_service,
+    recommendation_service
 )
 from backend.services.history_service import HistoryError
 from backend.logging_config import setup_logging
@@ -959,6 +964,31 @@ def energy_history(query: Annotated[EnergyHistoryQuery, Query()]):
         "pagination": _pagination(query, items, total),
         "items": items,
     }
+
+
+# ------------------------------------------------------------------
+# Switch-off recommendations (read-only; this computer only)
+# ------------------------------------------------------------------
+
+# Rule-based recommendations only (services/recommendation_rules.py).
+# Nothing here switches an appliance or sends a command.
+RECOMMENDATIONS_ENDPOINT = "GET /api/v1/energy/recommendations"
+
+
+@app.get("/api/v1/energy/recommendations",
+         response_model=RecommendationResponse,
+         dependencies=ENERGY_GUARDS)
+def energy_recommendations(query: Annotated[RecommendationQuery, Query()]):
+    now = recommendation_service.utc_now()
+    try:
+        result = recommendation_service.recommendations(
+            settings.db_path, query.device_id, now)
+    except HistoryError as error:
+        raise _history_failed(RECOMMENDATIONS_ENDPOINT, error)
+    except Exception:
+        raise _server_error(RECOMMENDATIONS_ENDPOINT,
+                            "Recommendation evaluation failed.")
+    return {"success": True, "device_id": query.device_id, **result}
 
 
 if __name__ == "__main__":

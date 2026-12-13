@@ -49,7 +49,7 @@ dashboard:
   power readings, with coverage, per period and in 15-minute, hourly or
   daily buckets. Read-only, this computer only. Today's readings are
   simulated, so the figures are simulated energy.
-- 1404 automated tests (pytest).
+- 1500 automated tests (pytest).
 
 **Not implemented:**
 
@@ -62,8 +62,10 @@ dashboard:
 - **Dashboard history, alerts and energy.** The history, alert and
   energy endpoints exist, but the dashboard doesn't use them yet. There is
   no remote (network) access to them.
-- **Energy optimisation.** There are no recommendations and no savings
-  figures yet.
+- **Energy optimisation.** There are only rule-based switch-off
+  recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
+  no learned optimisation and no measured savings. With the current
+  occupancy model they will rarely appear.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -138,12 +140,15 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── api/history_schemas.py     history query rules and response models
 │   ├── api/alert_schemas.py       alert query rules and response models
 │   ├── api/energy_schemas.py      energy query rules and response models
+│   ├── api/recommendation_schemas.py  recommendation query and response models
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
 │                      telemetry_service.py (authentication, AI and storage),
 │                      history_service.py (read-only history queries),
 │                      alert_service.py (alert list and acknowledgement),
 │                      energy_calculation.py (timestamp-based Fan/LED energy),
-│                      energy_monitoring_service.py (energy summary and history)
+│                      energy_monitoring_service.py (energy summary and history),
+│                      recommendation_rules.py (switch-off rules and parameters),
+│                      recommendation_service.py (reads evidence for the rules)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -156,7 +161,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1404 tests)
+├── tests/             pytest suite (1500 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -473,6 +478,7 @@ this file: they use temporary databases that are deleted afterwards.
 | POST | `/api/v1/alerts/{event_id}/acknowledge` | Marks one alert as reviewed. **This computer only** |
 | GET | `/api/v1/energy/summary` | Fan, LED and combined energy for a period, with coverage and current power; see [Appliance energy](#appliance-energy). **This computer only** |
 | GET | `/api/v1/energy/history` | Fan and LED energy in 15-minute, hourly or daily buckets. **This computer only** |
+| GET | `/api/v1/energy/recommendations` | Rule-based suggestions to switch the Fan or LED off; see [Switch-off recommendations](#switch-off-recommendations). Never switches anything. **This computer only** |
 
 Status codes:
 
@@ -1500,8 +1506,136 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/energy/history?device_id=sim-roo
 - Energy is calculated on every request: long periods of frequent
   readings are slow and are limited to 100,000 readings. Stored daily
   totals would need a write path and are not implemented.
-- There are no optimisation recommendations or savings figures yet, and
-  the dashboard does not show these endpoints.
+- The dashboard does not show these endpoints.
+
+## Switch-off recommendations
+
+`GET /api/v1/energy/recommendations?device_id=sim-living-room-01`
+
+Suggests switching the Fan or LED **off** when the stored readings show
+that the room has been unoccupied for the last 10 minutes. These are
+**fixed rules, not a learned or optimal policy**. The system **does not
+switch** anything: the response always has `"automatic_control": false`,
+and only a person can act on it. Like the other energy endpoints it is
+available only from this computer, reads the database through a read-only
+connection, needs `device_id` (unknown device: 404) and rejects unknown or
+repeated query parameters (422).
+
+The rules (in `backend/services/recommendation_rules.py`):
+
+| Rule | Recommends | When |
+|---|---|---|
+| `R1_FAN_UNOCCUPIED` | Fan off | Fan ON and drawing power; every prediction covering the last 10 minutes is Unoccupied with P(unoccupied) ≥ 0.80 |
+| `R2_LED_UNOCCUPIED` | LED off | The same, with P(unoccupied) ≥ 0.95, and the LED ON in every reading of the 10 minutes |
+
+Both rules also need all of these, and are evaluated separately (both can
+be recommended, or one, or none):
+
+- The latest telemetry, appliance reading and occupancy prediction are at
+  most 30 s old when the request is evaluated. Older data suppresses
+  everything (`telemetry_status: "stale"`).
+- **10 minutes of evidence, at least 80 % covered.** Each prediction
+  counts from its reading until the next reading, for at most 60 s (the
+  energy gap limit). So one prediction can never cover 10 minutes, a
+  longer gap is not bridged, and many nearly identical readings close
+  together count no more than one. Time after a missing sequence number,
+  and readings without exactly one prediction, are **unmeasured** — never
+  assumed to be empty.
+- No disagreement: one Occupied or weak prediction in the window
+  suppresses the rule. The confidence reported is the **lowest**
+  P(unoccupied) in the window, not an average.
+- No Fan or LED switching in the window (nothing here switches them, so
+  a change means someone operated them).
+- **The room is lit (light ≥ 400 lux) in every reading.** The occupancy
+  model was trained on an office where 99 % of occupied readings had at
+  least 392.5 lux, and it predicts "Unoccupied" for almost any dark room:
+  an occupied room at 0 lux and 950 ppm CO2 scores P(occupied) 0.02. Dark
+  readings are therefore not evidence (`dark_room_occupancy_unreliable`).
+
+**The LED's own light.** The light sensor also sees the LED, and light is
+the model's strongest input. The LED rule needs the LED on throughout the
+window (so all evidence was taken under the same light), the stricter
+0.95 threshold, and the lit-room rule. The LED's light pushes the model
+towards "Occupied", which is the safe direction for a switch-off
+suggestion. This **reduces the risk but does not solve it**: no sensor
+independent of the LED (such as a PIR motion sensor) confirms that the
+room is empty, and every LED recommendation says so in `limitations`.
+
+**Expect few recommendations.** With the LED on at about 455 lux, the
+current model gives P(occupied) above 0.28 even for an empty room, so in
+the simulator scenarios both rules are usually suppressed with
+`confidence_below_threshold` or `dark_room_occupancy_unreliable`. False
+negatives are intended: an unsafe suggestion is worse than none.
+
+**Parameters.** All thresholds are in `RecommendationPolicy` in
+`recommendation_rules.py` and are returned in every response under
+`policy`. They are **provisional engineering choices**, not validated
+optimum values; change them only with a documented reason.
+
+| Parameter | Value |
+|---|---|
+| Minimum unoccupied duration | 600 s |
+| Minimum coverage | 80 % |
+| Maximum age: telemetry / appliance reading / prediction | 30 s each |
+| Fan minimum P(unoccupied) | 0.80 |
+| LED minimum P(unoccupied) | 0.95 |
+| Minimum light for vacancy evidence | 400 lux |
+| Maximum time one reading covers | 60 s |
+
+**Savings are potential, not measured.** `potential_saving_wh_per_hour`
+is the appliance's current power: the energy (Wh) that would be saved for
+each hour it stays off, if the reading is right. It is labelled
+`"saving_type": "estimated_potential"`. Nothing is measured after a
+recommendation, and no recommendation is followed automatically.
+
+**Source labels.** Each recommendation and suppression shows the sources
+of its readings (`simulated`, `esp32`, or `mixed`). All current data is
+simulated.
+
+Example (shortened) when the Fan qualifies but the LED does not:
+
+```json
+{
+  "success": true,
+  "device_id": "sim-living-room-01",
+  "evaluated_at": "2026-12-12T15:00:05.000Z",
+  "automatic_control": false,
+  "telemetry_status": "fresh",
+  "recommendations": [{
+    "appliance_name": "Fan",
+    "recommendation": "switch_off",
+    "rule_id": "R1_FAN_UNOCCUPIED",
+    "current_state": "ON",
+    "current_power_w": 45.0,
+    "current_occupancy_status": "Unoccupied",
+    "unoccupied_duration_seconds": 600.0,
+    "supporting_readings": 20,
+    "occupancy_coverage_percent": 100.0,
+    "lowest_unoccupied_probability": 0.9,
+    "required_unoccupied_probability": 0.8,
+    "potential_saving_wh_per_hour": 45.0,
+    "saving_type": "estimated_potential",
+    "source_label": "simulated",
+    "latest_supporting_reading_at": "2026-12-12T15:00:00.000Z"
+  }],
+  "suppressed": [{
+    "appliance_name": "LED",
+    "rule_id": "R2_LED_UNOCCUPIED",
+    "reasons": [{"code": "confidence_below_threshold",
+                 "message": "At least one prediction in the last 10 minutes is not confident enough that the room is empty."}]
+  }]
+}
+```
+
+### Limitations
+
+- There is no PIR or other independent occupancy sensor: occupancy is a
+  model prediction from temperature, humidity, light and CO2, and the
+  model cannot tell an empty dark room from an occupied one.
+- The LED self-influence is reduced, not solved (see above).
+- The thresholds are provisional and have not been validated with real
+  occupants or hardware.
+- The dashboard does not show recommendations yet.
 
 ## Automated tests
 
@@ -1509,7 +1643,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/energy/history?device_id=sim-roo
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1404 tests in about 2 minutes. The tests load
+The suite currently passes: 1500 tests in about 3 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
