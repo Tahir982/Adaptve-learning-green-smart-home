@@ -601,6 +601,9 @@ def test_routes_and_methods_unchanged():
         # Added in Task 14: loopback clients only
         ("/api/v1/alerts", ("GET",)),
         ("/api/v1/alerts/{event_id}/acknowledge", ("POST",)),
+        # Added in Task 15C: loopback clients only, read-only
+        ("/api/v1/energy/summary", ("GET",)),
+        ("/api/v1/energy/history", ("GET",)),
     }
 
 

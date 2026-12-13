@@ -43,7 +43,13 @@ dashboard:
   `POST /api/v1/alerts/{event_id}/acknowledge`, see [Alerts](#alerts)):
   list stored anomaly alerts and mark them as reviewed. The status is
   stored in SQLite and survives restarts. This computer only.
-- 1205 automated tests (pytest).
+- Appliance energy monitoring (`GET /api/v1/energy/summary` and
+  `GET /api/v1/energy/history`, see [Appliance energy](#appliance-energy)):
+  Fan and LED energy (Wh, kWh) calculated from the time between stored
+  power readings, with coverage, per period and in 15-minute, hourly or
+  daily buckets. Read-only, this computer only. Today's readings are
+  simulated, so the figures are simulated energy.
+- 1404 automated tests (pytest).
 
 **Not implemented:**
 
@@ -53,9 +59,11 @@ dashboard:
 - **Live sensor data.** No physical sensor is connected and no real
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
-- **Dashboard history and alerts.** The history and alert endpoints
-  exist, but the dashboard doesn't use them yet. There is no energy
-  history and no remote (network) access to history or alerts.
+- **Dashboard history, alerts and energy.** The history, alert and
+  energy endpoints exist, but the dashboard doesn't use them yet. There is
+  no remote (network) access to them.
+- **Energy optimisation.** There are no recommendations and no savings
+  figures yet.
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -129,10 +137,13 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── api/telemetry_schemas.py   telemetry request and response models
 │   ├── api/history_schemas.py     history query rules and response models
 │   ├── api/alert_schemas.py       alert query rules and response models
+│   ├── api/energy_schemas.py      energy query rules and response models
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
 │                      telemetry_service.py (authentication, AI and storage),
 │                      history_service.py (read-only history queries),
-│                      alert_service.py (alert list and acknowledgement)
+│                      alert_service.py (alert list and acknowledgement),
+│                      energy_calculation.py (timestamp-based Fan/LED energy),
+│                      energy_monitoring_service.py (energy summary and history)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -145,7 +156,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1205 tests)
+├── tests/             pytest suite (1404 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -175,7 +186,8 @@ SQLite database (backend/database.py, data/smart_home.db)
    created/upgraded at startup; written by POST /api/v1/telemetry
    (readings and results) and by POST /api/v1/alerts/{event_id}/acknowledge
    (acknowledgement columns only); read (read-only connection) by
-   GET /api/v1/devices, /api/v1/history/* and /api/v1/alerts
+   GET /api/v1/devices, /api/v1/history/*, /api/v1/alerts and
+   /api/v1/energy/* (energy calculated by services/energy_calculation.py)
 
 Software simulator (simulator/) or ESP32 (future)
    --X-Device-Key-->  POST /api/v1/telemetry
@@ -347,8 +359,9 @@ If you change the port, the dashboard's `API_BASE_URL` in
 **Status:** `POST /api/v1/telemetry` writes readings and results. The
 only other write is [alert acknowledgement](#alerts), which sets two
 columns (`acknowledged`, `acknowledged_at`) of one anomaly event. The
-[history endpoints](#history-api) and the alert list only read, through a
-read-only connection. Dashboard history is not implemented. The
+[history endpoints](#history-api), the alert list and the
+[energy endpoints](#appliance-energy) only read, through a read-only
+connection. Dashboard history is not implemented. The
 prediction endpoints work exactly as before and do not read or write the
 database.
 
@@ -458,6 +471,8 @@ this file: they use temporary databases that are deleted afterwards.
 | GET | `/api/v1/history/anomalies` | Stored anomaly events. **This computer only** |
 | GET | `/api/v1/alerts` | Stored anomaly alerts with their acknowledgement status; see [Alerts](#alerts). **This computer only** |
 | POST | `/api/v1/alerts/{event_id}/acknowledge` | Marks one alert as reviewed. **This computer only** |
+| GET | `/api/v1/energy/summary` | Fan, LED and combined energy for a period, with coverage and current power; see [Appliance energy](#appliance-energy). **This computer only** |
+| GET | `/api/v1/energy/history` | Fan and LED energy in 15-minute, hourly or daily buckets. **This computer only** |
 
 Status codes:
 
@@ -1280,13 +1295,221 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/alerts/2/acknowledge
   thousands of alerts takes a few milliseconds (6,000 alerts: about 6 ms).
 - The dashboard does not show alerts yet.
 
+## Appliance energy
+
+Two read-only endpoints report how much energy the Fan and the LED used,
+calculated from the power readings stored by telemetry.
+
+- **These endpoints do not use the energy forecasting model.** That model
+  (`POST /api/energy/predict`) forecasts the UCI dataset's whole-house
+  consumption and says nothing about this home's Fan or LED.
+- **Today's readings come from the simulator, so the figures are
+  simulated energy, not real hardware measurements.** Every figure
+  reports its data source (`simulated` or `esp32`); see below.
+
+### How energy is calculated
+
+The calculation is in `backend/services/energy_calculation.py`; the
+endpoints only read the readings and call it.
+
+- Each reading's power is **held until the next reading** of the same
+  appliance: energy (Wh) = power (W) × seconds held / 3600; kWh = Wh / 1000.
+  Time comes only from the stored receive times (`received_at`), never
+  from the number of readings or the simulator's interval setting.
+- A reading is held for at most **60 seconds** (`max_gap_seconds`, a
+  provisional value). If the next reading comes later, only 60 s count and
+  the rest of the gap is **unmeasured**: no energy is invented for it.
+- **The last reading gets no energy**: nothing says how long it lasted.
+- A reading up to 60 s before `start_time` still counts for the part of
+  its hold inside the period. A reading at or after `end_time` is not part
+  of the period; it only shows that the reading before it was followed by
+  another.
+- The stored readings have no device-restart information, so all readings
+  of a device are treated as one continuous run.
+
+**Coverage:** `measured_seconds` is the time covered by held readings,
+`unmeasured_seconds` the rest of the period, and `coverage_percent` =
+measured ÷ period × 100. Low coverage means the energy figure is
+incomplete (missing readings), not that the appliance was off.
+`average_power_w` is the energy divided by the measured time only (`null`
+when nothing was measured).
+
+**Current power is not energy.** `current_power_w` is the power of the
+latest reading before `end_time`, if that reading is at most 60 s old;
+otherwise it is `null`, because an older reading says nothing about the
+present. `latest_reading` always shows that reading, with its age. The
+energy figures cover the whole period.
+
+**Data sources:** `energy_wh_by_source` splits energy by the source of
+the held reading. `sources` lists the sources in the period and
+`source_label` is `"simulated"`, `"esp32"`, `"mixed"`, or `null` when
+there are no readings. Simulated energy must not be presented as measured
+hardware energy.
+
+### Parameters
+
+| Parameter | Summary | History | Rules |
+|---|---|---|---|
+| `device_id` | required | required | Telemetry device ID rule; an unknown device returns 404 |
+| `start_time` | optional | optional | **Inclusive**; ISO 8601 with a time zone, as in the [History API](#query-parameters). Default: 24 hours before `end_time` |
+| `end_time` | optional | optional | **Exclusive**. Default: the time of the request |
+| `bucket` | – | required | `15m`, `1h` or `1d` |
+| `appliance_name` | – | optional | `Fan` or `LED`; both plus their total when omitted |
+| `limit` | – | 100 | 1 to 1000 buckets |
+| `offset` | – | 0 | 0 to 1,000,000 |
+
+- The period must be at most **31 days**, and `start_time` must be before
+  `end_time`.
+- At most **100,000 stored readings** can be processed in one request
+  (about 2.3 days at the simulator's 2-second interval). A longer period
+  returns HTTP 422 (`too_many_readings`); request a shorter one. Measured
+  on this computer: one day at 2-second readings takes about 1.7 s.
+- Unknown or repeated parameters and anything else invalid return HTTP
+  422; nothing is corrected silently.
+
+### `GET /api/v1/energy/summary`
+
+```json
+{
+  "success": true,
+  "device_id": "sim-room-01",
+  "period": {"start_time": "2026-12-12T18:00:00.000Z", "end_time": "2026-12-12T18:03:00.000Z",
+             "start_time_defaulted": false, "end_time_defaulted": false, "seconds": 180.0},
+  "max_gap_seconds": 60.0,
+  "sources": ["simulated"],
+  "source_label": "simulated",
+  "appliances": {
+    "Fan": {"energy_wh": 1.5, "energy_kwh": 0.0015, "average_power_w": 36.0,
+            "measured_seconds": 150.0, "unmeasured_seconds": 30.0, "coverage_percent": 83.33,
+            "energy_wh_by_source": {"simulated": 1.5},
+            "readings_in_period": 3, "capped_gaps": 1, "duplicate_readings": 0,
+            "missing_sequence_numbers": 0, "sources": ["simulated"], "source_label": "simulated",
+            "current_power_w": 0.0,
+            "latest_reading": {"received_at": "2026-12-12T18:02:30.000Z", "state": "OFF",
+                               "power_w": 0.0, "source": "simulated", "age_seconds": 30.0}},
+    "LED": {"energy_wh": 0.3, "energy_kwh": 0.0003, "...": "same fields"}
+  },
+  "combined": {"energy_wh": 1.8, "energy_kwh": 0.0018,
+               "energy_wh_by_source": {"simulated": 1.8}, "lowest_coverage_percent": 83.33}
+}
+```
+
+- `combined` is the sum of the separately calculated Fan and LED figures;
+  its coverage is the **lower** of the two, not an average.
+- `capped_gaps` and `missing_sequence_numbers` count gaps between the
+  readings used, including the one just before `start_time` and the one at
+  or after `end_time`. `duplicate_readings` is normally 0 (the database
+  does not store a sequence number twice).
+- A period without readings returns 0 Wh, 0 % coverage,
+  `average_power_w: null`, `current_power_w: null` and `source_label: null`.
+
+### `GET /api/v1/energy/history`
+
+```json
+{
+  "success": true,
+  "device_id": "sim-room-01",
+  "period": {"start_time": "2026-12-12T18:58:00.000Z", "end_time": "2026-12-12T19:02:00.000Z",
+             "start_time_defaulted": false, "end_time_defaulted": false, "seconds": 240.0},
+  "max_gap_seconds": 60.0,
+  "timezone": "Asia/Karachi",
+  "filters": {"bucket": "1d", "appliance_name": null},
+  "pagination": {"limit": 100, "offset": 0, "returned": 2, "total": 2, "has_more": false},
+  "items": [
+    {"bucket_start": "2026-12-12T19:00:00.000Z", "bucket_end": "2026-12-13T19:00:00.000Z",
+     "local_date": "2026-12-13",
+     "period_start": "2026-12-12T19:00:00.000Z", "period_end": "2026-12-12T19:02:00.000Z",
+     "is_partial": true,
+     "appliances": {"Fan": {"energy_wh": 1.5, "energy_kwh": 0.0015, "average_power_w": 45.0,
+                            "measured_seconds": 120.0, "unmeasured_seconds": 0.0,
+                            "coverage_percent": 100.0, "energy_wh_by_source": {"simulated": 1.5}},
+                    "LED": {"...": "same fields"}},
+     "combined": {"energy_wh": 1.5, "energy_kwh": 0.0015,
+                  "energy_wh_by_source": {"simulated": 1.5}, "lowest_coverage_percent": 100.0}},
+    {"bucket_start": "2026-12-11T19:00:00.000Z", "...": "the older day"}
+  ]
+}
+```
+
+**Buckets and time zones:**
+
+- `15m` and `1h` buckets are aligned to **UTC** (for example 18:00, 18:15,
+  ... UTC); `local_date` is `null`.
+- `1d` buckets are **Asia/Karachi calendar days**: each runs from local
+  midnight to local midnight, which is 19:00 UTC to 19:00 UTC today.
+  `bucket_start`/`bucket_end` give the UTC limits and `local_date` the
+  local date. Day lengths come from the time-zone database (Pakistan has
+  no daylight saving time today; days of 23 and 25 hours in 2008 and 2009
+  are handled).
+- Held power that crosses a bucket boundary is **split in proportion to
+  time** between the buckets; nothing is given to the bucket of the first
+  reading only. The buckets add up to the summary of the same period.
+
+**Partial buckets:** only buckets that overlap the period are returned.
+The first and last bucket are usually cut to the period:
+`bucket_start`/`bucket_end` are the full bucket, `period_start`/
+`period_end` the part inside the period, and `is_partial` is `true`. All
+figures of a cut bucket (energy, measured and unmeasured seconds,
+coverage) refer to `period_start`–`period_end` only.
+
+**Order and pages:** newest bucket first. `total` is the number of
+buckets in the period; only the requested page is calculated. A bucket
+without readings is still listed, with 0 Wh and 0 % coverage, so missing
+data is visible. A page past the last bucket is empty (`items: []`). With
+`appliance_name`, only that appliance is returned and `combined` is
+`null`.
+
+### Security
+
+- Like the history and alert endpoints, these answer **only this
+  computer** (`127.0.0.1` / `::1`); other clients get HTTP 403
+  `{"detail": "Energy endpoints are available only from this computer (127.0.0.1 or ::1)."}`
+  before any parameter is checked. The address is the connection's own;
+  `X-Forwarded-For` and similar headers are ignored. A reverse proxy on
+  this computer must not be put in front of the backend.
+- Read-only: the endpoints never write to the database.
+- Status codes: 200, 403, 404 `{"detail": "Device not found."}`, 422, 503
+  `{"detail": "Database unavailable."}`, 500
+  `{"detail": "Stored readings are inconsistent; energy cannot be calculated."}`
+  (stored readings whose sequence numbers go down as time goes up, which
+  telemetry does not store unless the server clock moved backwards) or
+  `{"detail": "Energy query failed."}`.
+
+### Examples (PowerShell, on the computer running the backend)
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/energy/summary?device_id=sim-room-01"
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/energy/history?device_id=sim-room-01&bucket=1h&appliance_name=Fan"
+```
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/energy/history?device_id=sim-room-01&bucket=1d&start_time=2026-12-01T00:00:00%2B05:00&end_time=2026-12-08T00:00:00%2B05:00"
+```
+
+### Limitations
+
+- All current data is simulated: no figure is a real hardware
+  measurement, and no ESP32 sends data yet.
+- The 60 s maximum gap is provisional and must be reviewed once the ESP32
+  reporting interval is known.
+- Device restarts cannot be detected (no restart information is stored);
+  the time between readings is limited only by the 60 s rule.
+- Energy is calculated on every request: long periods of frequent
+  readings are slow and are limited to 100,000 readings. Stored daily
+  totals would need a write path and are not implemented.
+- There are no optimisation recommendations or savings figures yet, and
+  the dashboard does not show these endpoints.
+
 ## Automated tests
 
 ```powershell
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1205 tests in about 2 minutes. The tests load
+The suite currently passes: 1404 tests in about 2 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

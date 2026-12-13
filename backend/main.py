@@ -23,6 +23,14 @@ from backend.api.alert_schemas import (
     NoQuery,
     parse_event_id
 )
+from backend.api.energy_schemas import (
+    DEFAULT_PERIOD,
+    MAX_PERIOD,
+    EnergyHistoryQuery,
+    EnergyHistoryResponse,
+    EnergySummaryQuery,
+    EnergySummaryResponse
+)
 from backend.api.history_schemas import (
     AnomalyHistoryResponse,
     ApplianceHistoryQuery,
@@ -39,7 +47,9 @@ from backend.api.telemetry_schemas import (
 )
 from backend.config import APP_VERSION, load_settings
 from backend.database import initialize_database, utc_timestamp
-from backend.services import alert_service, history_service
+from backend.services import (
+    alert_service, energy_monitoring_service, history_service
+)
 from backend.services.history_service import HistoryError
 from backend.logging_config import setup_logging
 from backend.services.anomaly_service import AnomalyDetectionService
@@ -837,6 +847,118 @@ def acknowledge_alert(
         raise _server_error(ACKNOWLEDGE_ENDPOINT,
                             "Alert acknowledgement failed.")
     return {"success": True, "already_acknowledged": already, "alert": item}
+
+
+# ------------------------------------------------------------------
+# Appliance energy (read-only; this computer only)
+# ------------------------------------------------------------------
+
+# Energy is calculated from stored Fan/LED readings by
+# services/energy_calculation.py (Task 15B), through
+# services/energy_monitoring_service.py. The UCI whole-house forecasting
+# model (POST /api/energy/predict) is not used here.
+ENERGY_SUMMARY_ENDPOINT = "GET /api/v1/energy/summary"
+ENERGY_HISTORY_ENDPOINT = "GET /api/v1/energy/history"
+ENERGY_LOOPBACK_DETAIL = (
+    "Energy endpoints are available only from this computer "
+    "(127.0.0.1 or ::1)."
+)
+
+
+def require_loopback_for_energy(request: Request):
+    """Same rule and order as the history endpoints: refused clients
+    get HTTP 403 before any query parameter is checked."""
+    _refuse_unless_loopback(request, ENERGY_LOOPBACK_DETAIL)
+
+
+ENERGY_GUARDS = [
+    Depends(require_loopback_for_energy),
+    Depends(reject_repeated_query_parameters),
+]
+
+
+def _invalid_period(message, kind="value_error", value=None):
+    return RequestValidationError([{
+        "type": kind,
+        "loc": ("query", "start_time"),
+        "msg": message,
+        "input": value,
+    }])
+
+
+def _energy_period(query):
+    """Return (start, end, period) for an energy query. end defaults to
+    the time of the request (to the millisecond, as stored); start to
+    24 hours before end. start must be before end; at most 31 days."""
+    now = datetime.now(timezone.utc)
+    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+    end = query.end_time or now
+    start = query.start_time or end - DEFAULT_PERIOD
+    if start >= end:
+        raise _invalid_period(
+            "Value error, start_time must be earlier than end_time",
+            value=utc_timestamp(start))
+    if end - start > MAX_PERIOD:
+        raise _invalid_period(
+            "Value error, the period must not be longer than 31 days",
+            value=utc_timestamp(start))
+    period = {
+        "start_time": utc_timestamp(start),
+        "end_time": utc_timestamp(end),
+        "start_time_defaulted": query.start_time is None,
+        "end_time_defaulted": query.end_time is None,
+        "seconds": (end - start).total_seconds(),
+    }
+    return start, end, period
+
+
+def _run_energy(endpoint, read):
+    try:
+        return read()
+    except energy_monitoring_service.TooManyReadings as error:
+        logger.warning("Request rejected: %s (HTTP 422, %d readings)",
+                       endpoint, error.count)
+        raise _invalid_period(
+            "The period contains {} readings; at most {} can be processed "
+            "in one request. Request a shorter period.".format(
+                error.count, energy_monitoring_service.MAX_READINGS),
+            kind="too_many_readings") from None
+    except HistoryError as error:
+        raise _history_failed(endpoint, error)
+    except Exception:
+        raise _server_error(endpoint, "Energy query failed.")
+
+
+@app.get("/api/v1/energy/summary", response_model=EnergySummaryResponse,
+         dependencies=ENERGY_GUARDS)
+def energy_summary(query: Annotated[EnergySummaryQuery, Query()]):
+    start, end, period = _energy_period(query)
+    result = _run_energy(ENERGY_SUMMARY_ENDPOINT, lambda: (
+        energy_monitoring_service.energy_summary(
+            settings.db_path, query.device_id, start, end)))
+    return {"success": True, "device_id": query.device_id,
+            "period": period, **result}
+
+
+@app.get("/api/v1/energy/history", response_model=EnergyHistoryResponse,
+         dependencies=ENERGY_GUARDS)
+def energy_history(query: Annotated[EnergyHistoryQuery, Query()]):
+    start, end, period = _energy_period(query)
+    items, total = _run_energy(ENERGY_HISTORY_ENDPOINT, lambda: (
+        energy_monitoring_service.energy_history(
+            settings.db_path, query.device_id, query.bucket, start, end,
+            query.limit, query.offset, query.appliance_name)))
+    return {
+        "success": True,
+        "device_id": query.device_id,
+        "period": period,
+        "max_gap_seconds": energy_monitoring_service.DEFAULT_MAX_GAP_SECONDS,
+        "timezone": "Asia/Karachi" if query.bucket == "1d" else "UTC",
+        "filters": {"bucket": query.bucket,
+                    "appliance_name": query.appliance_name},
+        "pagination": _pagination(query, items, total),
+        "items": items,
+    }
 
 
 if __name__ == "__main__":
