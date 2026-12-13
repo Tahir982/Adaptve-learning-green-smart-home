@@ -124,6 +124,49 @@ async function checkApiHealth() {
 
 // 3. NAVIGATION
 
+// Views selected by the URL hash: #overview (default) and #energy.
+// Navigation only shows and hides views; it sends no request.
+const VIEWS = {
+    overview: { title: "Overview", viewId: "overviewView" },
+    energy: { title: "Energy Analytics", viewId: "analyticsView" }
+};
+const DEFAULT_VIEW = "overview";
+const DOCUMENT_TITLE = document.title;
+
+// Any hash other than a known view (including none) shows the Overview.
+function viewFromHash(hash) {
+    const name = String(hash || "").replace(/^#/, "");
+    return Object.prototype.hasOwnProperty.call(VIEWS, name) ? name : DEFAULT_VIEW;
+}
+
+function showView(name, moveFocus) {
+    Object.entries(VIEWS).forEach(([viewName, view]) => {
+        const element = document.getElementById(view.viewId);
+        if (element) element.hidden = viewName !== name;
+    });
+
+    document.querySelectorAll(".nav-item[data-view]").forEach(item => {
+        const active = item.dataset.view === name;
+        item.classList.toggle("is-active", active);
+        if (active) {
+            item.setAttribute("aria-current", "page");
+        } else {
+            item.removeAttribute("aria-current");
+        }
+    });
+
+    document.getElementById("pageTitle").textContent = VIEWS[name].title;
+    document.title = name === DEFAULT_VIEW
+        ? DOCUMENT_TITLE
+        : `${VIEWS[name].title} \u00b7 ${DOCUMENT_TITLE}`;
+
+    if (moveFocus) {
+        // After a navigation, start reading the new view from the top.
+        window.scrollTo(0, 0);
+        document.getElementById("main").focus({ preventScroll: true });
+    }
+}
+
 function initializeNavigation() {
     const sidebar = document.getElementById("sidebar");
     const backdrop = document.getElementById("sidebarBackdrop");
@@ -164,9 +207,24 @@ function initializeNavigation() {
         });
     });
 
-    document.querySelector(".nav-item.is-active").addEventListener("click", () => {
-        closeSidebar(false);
+    // Selecting a view closes the mobile drawer; the hash change (also
+    // from the browser's back and forward buttons) switches the view.
+    document.querySelectorAll(".nav-item[data-view]").forEach(item => {
+        item.addEventListener("click", () => {
+            const drawerWasOpen = sidebar.classList.contains("is-open");
+            closeSidebar(false);
+            // The current view's link changes no hash: keep focus out of
+            // the closed drawer.
+            if (drawerWasOpen && item.dataset.view === viewFromHash(window.location.hash)) {
+                document.getElementById("main").focus({ preventScroll: true });
+            }
+        });
     });
+
+    window.addEventListener("hashchange", () => {
+        showView(viewFromHash(window.location.hash), true);
+    });
+    showView(viewFromHash(window.location.hash), false);
 }
 
 

@@ -33,6 +33,10 @@
         <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9.5 6V3.5M14.5 6V3.5M9.5 20.5V18M14.5 20.5V18M6 9.5H3.5M6 14.5H3.5M20.5 9.5H18M20.5 14.5H18"/></symbol>
         <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></symbol>
         <symbol id="i-server" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="7" rx="2"/><rect x="3.5" y="13" width="17" height="7" rx="2"/><path d="M7.5 7.5h.01M7.5 16.5h.01"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4.2h-4.2"/></symbol>
+        <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16"/><rect x="6" y="11" width="3" height="6" rx="0.8"/><rect x="11" y="7" width="3" height="10" rx="0.8"/><rect x="16" y="13" width="3" height="4" rx="0.8"/></symbol>
+        <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/></symbol>
+        <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19c0-8 5.5-13.5 14-14-.3 8.7-5.8 14-14 14z"/><path d="M5 19 13 11"/></symbol>
         <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9.5 3.5h5M10.5 3.5v5.2L5 18.3A1.5 1.5 0 0 0 6.3 20.5h11.4a1.5 1.5 0 0 0 1.3-2.2l-5.5-9.6V3.5"/><path d="M7.6 14.5h8.8"/></symbol>
     </svg>
 
@@ -53,7 +57,7 @@
 
             <nav class="nav" aria-label="Dashboard sections">
                 <span class="nav-label">Workspace</span>
-                <a href="#main" class="nav-item is-active" aria-current="page">
+                <a href="#overview" class="nav-item is-active" data-view="overview" aria-current="page">
                     <svg class="icon"><use href="#i-overview"/></svg>
                     <span>Overview</span>
                 </a>
@@ -64,11 +68,10 @@
                     <span>Occupancy</span>
                     <span class="nav-badge">In development</span>
                 </button>
-                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Energy Analytics">
+                <a href="#energy" class="nav-item" data-view="energy">
                     <svg class="icon"><use href="#i-bolt"/></svg>
                     <span>Energy Analytics</span>
-                    <span class="nav-badge">In development</span>
-                </button>
+                </a>
                 <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Appliances">
                     <svg class="icon"><use href="#i-plug"/></svg>
                     <span>Appliances</span>
@@ -105,7 +108,7 @@
 
                 <div class="topbar-title">
                     <span class="breadcrumb">Dashboard</span>
-                    <h1>Overview</h1>
+                    <h1 id="pageTitle">Overview</h1>
                 </div>
 
                 <div class="topbar-meta">
@@ -118,6 +121,9 @@
             </header>
 
             <main class="content" id="main" tabindex="-1">
+
+                <!-- ============ OVERVIEW VIEW (default) ============ -->
+                <div class="view" id="overviewView" data-view="overview">
 
                 <!-- Introduction -->
                 <section class="card hero" aria-labelledby="heroTitle">
@@ -372,6 +378,197 @@
                         </div>
                     </div>
                 </section>
+
+                </div>
+                <!-- ============ END OVERVIEW VIEW ============ -->
+
+                <!-- ============ ENERGY ANALYTICS VIEW ============ -->
+                <!-- Structure only: every value below is a placeholder until a
+                     device's stored telemetry is loaded. Nothing here switches
+                     an appliance. -->
+                <div class="view" id="analyticsView" data-view="energy" hidden>
+
+                    <section class="analytics-header" aria-labelledby="analyticsTitle">
+                        <div class="analytics-heading">
+                            <h2 id="analyticsTitle">Fan and LED energy monitoring</h2>
+                            <p>
+                                Fan and LED energy calculated from stored telemetry, with
+                                occupancy-aware switch-off recommendations and simulated
+                                potential savings.
+                            </p>
+                        </div>
+                        <div class="analytics-toolbar" id="analyticsToolbar" role="group" aria-label="Energy Analytics controls">
+                            <label class="field" for="analyticsDevice">
+                                <span class="field-label">Device</span>
+                                <select class="field-control" id="analyticsDevice" disabled>
+                                    <option value="">No device loaded</option>
+                                </select>
+                            </label>
+                            <label class="field" for="analyticsPeriod">
+                                <span class="field-label">Period</span>
+                                <select class="field-control" id="analyticsPeriod" disabled>
+                                    <option value="24h">Last 24 hours</option>
+                                    <option value="7d">Last 7 days</option>
+                                </select>
+                            </label>
+                            <button type="button" class="btn btn--secondary" id="analyticsRefresh" data-label="Refresh" disabled>
+                                <svg class="icon icon--line"><use href="#i-refresh"/></svg>
+                                <span class="btn-label">Refresh</span>
+                            </button>
+                        </div>
+                    </section>
+
+                    <div class="analytics-status" id="analyticsStatus" data-state="idle">
+                        <div class="analytics-status-main" role="status">
+                            <span class="chip chip--muted" id="analyticsSource">Source: not loaded</span>
+                            <span class="analytics-status-text" id="analyticsFreshness">
+                                Telemetry status will appear when a device is selected.
+                            </span>
+                        </div>
+                        <span class="analytics-status-note" id="analyticsControlNote">
+                            <svg class="icon"><use href="#i-lock"/></svg>
+                            No appliance is switched automatically.
+                        </span>
+                    </div>
+
+                    <section class="kpi-grid" id="analyticsKpis" aria-label="Key energy figures">
+                        <article class="card kpi" id="kpiCurrentPower" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Current power</span>
+                                <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-bolt"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="kpiCurrentPowerValue">&mdash;</span><span class="unit">W</span></p>
+                            <p class="kpi-meta" id="kpiCurrentPowerMeta">Fan + LED, from the latest reading.</p>
+                        </article>
+                        <article class="card kpi" id="kpiToday" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Today's energy</span>
+                                <span class="kpi-icon kpi-icon--teal"><svg class="icon"><use href="#i-calendar"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="kpiTodayValue">&mdash;</span><span class="unit">kWh</span></p>
+                            <p class="kpi-meta" id="kpiTodayMeta">Since midnight, Asia/Karachi.</p>
+                        </article>
+                        <article class="card kpi" id="kpiPeriod" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Period energy</span>
+                                <span class="kpi-icon kpi-icon--blue"><svg class="icon"><use href="#i-chart"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="kpiPeriodValue">&mdash;</span><span class="unit">kWh</span></p>
+                            <p class="kpi-meta" id="kpiPeriodMeta">Fan + LED over the selected period.</p>
+                        </article>
+                        <article class="card kpi" id="kpiCoverage" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Data coverage</span>
+                                <span class="kpi-icon kpi-icon--slate"><svg class="icon"><use href="#i-database"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="kpiCoverageValue">&mdash;</span><span class="unit">%</span></p>
+                            <p class="kpi-meta" id="kpiCoverageMeta">Share of the period covered by readings.</p>
+                        </article>
+                    </section>
+
+                    <section class="card module" id="analyticsComparison" data-state="idle" aria-labelledby="analyticsComparisonTitle">
+                        <header class="module-header">
+                            <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-plug"/></svg></span>
+                            <div>
+                                <h3 id="analyticsComparisonTitle">Fan and LED comparison</h3>
+                                <p>Energy, power and coverage per appliance</p>
+                            </div>
+                        </header>
+                        <div class="comparison-grid">
+                            <article class="comparison" id="comparisonFan" aria-labelledby="comparisonFanTitle">
+                                <div class="comparison-head">
+                                    <span class="appliance-icon appliance-icon--fan"><svg class="icon"><use href="#i-fan"/></svg></span>
+                                    <h4 id="comparisonFanTitle">Electric Fan</h4>
+                                </div>
+                                <p class="empty-text" id="comparisonFanBody">Data will appear when a device is selected and telemetry is available.</p>
+                            </article>
+                            <article class="comparison" id="comparisonLed" aria-labelledby="comparisonLedTitle">
+                                <div class="comparison-head">
+                                    <span class="appliance-icon appliance-icon--led"><svg class="icon"><use href="#i-bulb"/></svg></span>
+                                    <h4 id="comparisonLedTitle">LED Light</h4>
+                                </div>
+                                <p class="empty-text" id="comparisonLedBody">Data will appear when a device is selected and telemetry is available.</p>
+                            </article>
+                        </div>
+                    </section>
+
+                    <section class="card module" id="analyticsTrend" data-state="idle" aria-labelledby="analyticsTrendTitle">
+                        <header class="module-header">
+                            <span class="module-icon module-icon--blue"><svg class="icon"><use href="#i-chart"/></svg></span>
+                            <div>
+                                <h3 id="analyticsTrendTitle">Energy trend</h3>
+                                <p>Fan and LED energy per interval for the selected period</p>
+                            </div>
+                        </header>
+                        <figure class="chart chart--trend">
+                            <div class="chart-canvas chart-canvas--trend" id="analyticsTrendChart">
+                                <div class="empty-state" id="analyticsTrendEmpty">
+                                    <svg class="icon"><use href="#i-chart"/></svg>
+                                    <p class="empty-title">No trend data yet</p>
+                                    <p class="empty-text">The chart will appear when a device is selected and telemetry is available.</p>
+                                </div>
+                            </div>
+                        </figure>
+                    </section>
+
+                    <div class="grid grid--analytics">
+                        <section class="card module" id="analyticsRecommendations" data-state="idle" aria-labelledby="analyticsRecommendationsTitle">
+                            <header class="module-header module-header--wrap">
+                                <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-person"/></svg></span>
+                                <div>
+                                    <h3 id="analyticsRecommendationsTitle">Switch-off recommendations</h3>
+                                    <p>Occupancy-aware rules for the Fan and LED</p>
+                                </div>
+                                <span class="chip chip--muted chip--persistent">Recommendation only</span>
+                            </header>
+                            <div class="analytics-list" id="analyticsRecommendationList">
+                                <div class="empty-state">
+                                    <svg class="icon"><use href="#i-info"/></svg>
+                                    <p class="empty-title">No recommendations loaded</p>
+                                    <p class="empty-text">Recommendations will appear when a device is selected and telemetry is available.</p>
+                                </div>
+                            </div>
+                            <p class="note">
+                                Recommendations are suggestions for a person to act on. No appliance is
+                                switched automatically.
+                            </p>
+                        </section>
+
+                        <section class="card module" id="analyticsSavings" data-state="idle" aria-labelledby="analyticsSavingsTitle">
+                            <header class="module-header module-header--wrap">
+                                <span class="module-icon module-icon--amber"><svg class="icon"><use href="#i-leaf"/></svg></span>
+                                <div>
+                                    <h3 id="analyticsSavingsTitle">Simulated potential savings</h3>
+                                    <p>Hypothetical baseline versus switch-off scenario</p>
+                                </div>
+                                <span class="chip chip--demo chip--persistent">Simulated &middot; not measured</span>
+                            </header>
+                            <div class="analytics-list" id="analyticsSavingsResult">
+                                <div class="empty-state">
+                                    <svg class="icon"><use href="#i-leaf"/></svg>
+                                    <p class="empty-title">No simulation loaded</p>
+                                    <p class="empty-text">A simulation will appear when a device is selected and telemetry is available.</p>
+                                </div>
+                            </div>
+                            <p class="note">
+                                A hypothetical calculation based on the current recommendations, not a
+                                measurement. Results are not stored.
+                            </p>
+                        </section>
+                    </div>
+
+                    <p class="note analytics-footnote" id="analyticsUciNote">
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <span>
+                            Fan and LED figures come from this system's stored telemetry. The Energy
+                            Forecasting card on the Overview is a separate demonstration of a model
+                            trained on the UCI Appliances Energy dataset (a whole house); it does not
+                            forecast the Fan or LED.
+                        </span>
+                    </p>
+
+                </div>
+                <!-- ============ END ENERGY ANALYTICS VIEW ============ -->
 
             </main>
 

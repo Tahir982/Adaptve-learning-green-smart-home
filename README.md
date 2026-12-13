@@ -49,7 +49,10 @@ dashboard:
   power readings, with coverage, per period and in 15-minute, hourly or
   daily buckets. Read-only, this computer only. Today's readings are
   simulated, so the figures are simulated energy.
-- 1689 automated tests (pytest).
+- Dashboard navigation between two views, **Overview** (the default) and
+  **Energy Analytics** (see [Dashboard views](#dashboard-views)). The
+  Energy Analytics view is a layout only: it shows no data yet.
+- 1770 automated tests (pytest).
 
 **Not implemented:**
 
@@ -60,8 +63,9 @@ dashboard:
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
 - **Dashboard history, alerts and energy.** The history, alert and
-  energy endpoints exist, but the dashboard doesn't use them yet. There is
-  no remote (network) access to them.
+  energy endpoints exist, but the dashboard doesn't use them yet: the
+  Energy Analytics view has empty placeholders and makes no requests.
+  There is no remote (network) access to them.
 - **Energy optimisation.** There are only rule-based switch-off
   recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
   no learned optimisation and no measured savings. With the current
@@ -71,8 +75,9 @@ dashboard:
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
   anything on or off.
-- **Charts.** The energy chart is a placeholder. Four of the five sidebar
-  menu items show "under development".
+- **Charts.** The energy chart is a placeholder. Three of the five sidebar
+  menu items (Occupancy, Appliances, Anomaly Alerts) show "under
+  development".
 
 ## Important limitations
 
@@ -157,7 +162,7 @@ Adaptive_Learning_Green_Smart_Home/
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
-│   ├── js/app.js      calls the backend
+│   ├── js/app.js      calls the backend; switches between views
 │   └── connection_test.html   simple /health check page
 ├── simulator/         software telemetry simulator (synthetic readings; not hardware)
 │   ├── config.py      settings from SMART_HOME_* environment variables
@@ -166,7 +171,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1689 tests)
+├── tests/             pytest suite (1770 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -284,6 +289,42 @@ Then open `http://127.0.0.1:5500/index.html`.
 On the dashboard, the **Test Occupancy Prediction**, **Test Energy Forecast**
 and **Run Anomaly Demo** buttons send fixed demonstration inputs to the
 backend.
+
+### Dashboard views
+
+The sidebar switches between two views of the same page. The address
+(hash) selects the view, so a view can be bookmarked or opened directly,
+and the browser's back and forward buttons switch views:
+
+| View | Address | Contents |
+| --- | --- | --- |
+| Overview (default) | `index.html` or `index.html#overview` | the three model demonstrations, unchanged |
+| Energy Analytics | `index.html#energy` | Fan and LED energy layout (placeholders only) |
+
+Any other hash shows the Overview. On a narrow screen, choosing a view
+closes the navigation drawer. Occupancy, Appliances and Anomaly Alerts are
+still marked "In development" and only show a notice.
+
+**The Energy Analytics view is structure only.** It has a device and
+period selector and a Refresh button (all disabled), a source and freshness
+line, four figures (current power, today's energy, period energy, data
+coverage), a Fan and LED comparison, an energy trend chart area, switch-off
+recommendations and simulated potential savings. Each shows a dash or
+"Data will appear when a device is selected and telemetry is available."
+It sends no requests and contains no energy values, chart data,
+recommendations or savings figures. Connecting it to the
+[energy endpoints](#appliance-energy) is a separate, later step.
+
+The view states that no appliance is switched automatically and that the
+Overview's Energy Forecasting card (a model trained on the UCI whole-house
+dataset) is separate from Fan and LED monitoring.
+
+Views are switched by `js/app.js` alone (no framework and no new
+dependency). `tests/test_dashboard_navigation.py` checks the markup and
+code statically, including that the Overview markup and demonstration
+functions are unchanged. Clicking, back and forward, the mobile drawer and
+the layout at 1440, 768 and 375 pixels wide were checked by hand in a
+browser.
 
 ## Configuration
 
@@ -1779,7 +1820,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1689 tests in about 3½ minutes. The tests load
+The suite currently passes: 1770 tests in about 3½ minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
