@@ -52,9 +52,9 @@ dashboard:
 - Dashboard navigation between two views, **Overview** (the default) and
   **Energy Analytics** (see [Dashboard views](#dashboard-views)). Energy
   Analytics lists the registered devices and shows the selected device's
-  Fan and LED energy summary for the last 24 hours (figures and a Fan/LED
-  comparison). History, recommendations and savings are not displayed yet.
-- 1832 automated tests (pytest).
+  Fan and LED energy for the last 24 hours (figures, a Fan/LED comparison
+  and an hourly chart). Recommendations and savings are not displayed yet.
+- 1866 automated tests (pytest).
 
 **Not implemented:**
 
@@ -65,10 +65,10 @@ dashboard:
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
 - **Dashboard history, alerts and energy.** The dashboard doesn't use the
-  history or alert endpoints. Energy Analytics requests the energy data
-  but shows only its status; the figures, chart, recommendations and
-  savings are still placeholders. There is no remote (network) access to
-  these endpoints.
+  sensor history or alert endpoints. Energy Analytics shows the energy
+  figures, the Fan/LED comparison and the hourly energy chart; its
+  recommendations and savings are still placeholders. There is no remote
+  (network) access to these endpoints.
 - **Energy optimisation.** There are only rule-based switch-off
   recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
   no learned optimisation and no measured savings. With the current
@@ -174,7 +174,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1832 tests; tests/frontend/ holds the browser test page)
+├── tests/             pytest suite (1866 tests; tests/frontend/ holds the browser test page)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -302,7 +302,7 @@ and the browser's back and forward buttons switch views:
 | View | Address | Contents |
 | --- | --- | --- |
 | Overview (default) | `index.html` or `index.html#overview` | the three model demonstrations, unchanged |
-| Energy Analytics | `index.html#energy` | device selection, energy figures and the Fan/LED comparison |
+| Energy Analytics | `index.html#energy` | device selection, energy figures, the Fan/LED comparison and the hourly chart |
 
 Any other hash shows the Overview. On a narrow screen, choosing a view
 closes the navigation drawer. Occupancy, Appliances and Anomaly Alerts are
@@ -311,13 +311,13 @@ still marked "In development" and only show a notice.
 The Energy Analytics view has a device selector, a period (the last 24
 hours only), a Refresh button, a status line, four figures (current power,
 energy over the last 24 hours, data coverage, data source), a Fan and LED
-comparison, an energy trend chart area, switch-off recommendations and
+comparison, an hourly energy chart, switch-off recommendations and
 simulated potential savings.
 
-**What works so far: devices, data loading, the figures and the Fan/LED
-comparison.** The chart, recommendations and savings still show "Data will
-appear when a device is selected and telemetry is available": that data is
-loaded and checked, but not displayed yet.
+**What works so far: devices, data loading, the figures, the Fan/LED
+comparison and the hourly chart.** Recommendations and savings still show
+"... will appear when a device is selected and telemetry is available": that
+data is loaded and checked, but not displayed yet.
 
 - **Devices.** The first time the view is opened, the dashboard requests
   `GET /api/v1/devices` and lists the devices it returns (sorted by ID). If
@@ -384,6 +384,39 @@ when the request is answered, not a calendar day.
   fails, the earlier figures stay, dimmed, under an "Out of date" note with
   the time they were received. While another device loads, its figures are
   not shown.
+
+**Hourly energy chart.** It comes only from
+`GET /api/v1/energy/history?device_id=...&bucket=1h` (the default last 24
+hours), with the backend's own values.
+
+- **Bars.** One stacked bar per hour: Fan below, LED above, on one energy
+  scale for every hour (Wh, or kWh once an hour reaches 1,000 Wh). A
+  positive value too small to see is drawn at least 2 pixels high.
+- **Measured zero and missing data.** An hour where an appliance was
+  measured but used no energy shows a dark line on the axis. An hour
+  without readings is hatched and called "Not measured": the backend
+  reports 0 Wh for it, but that is no measurement, not zero use. If only
+  one appliance was measured, only it is drawn, and the hour's total says
+  so. Nothing is interpolated.
+- **Coverage.** Under the bars, a row per appliance shows each hour as fully
+  measured, partly measured or not measured.
+- **Time.** The backend groups readings into UTC hours. The first and last
+  hours are cut to the 24-hour period and drawn narrower, in proportion.
+  Labels use the browser's time zone, as elsewhere on the dashboard; the
+  caption names the zone and its UTC offset, and the details give each
+  hour in local time and in UTC. A label at local midnight shows the date.
+- **Details.** Hovering over an hour, or moving between hours with the
+  arrow keys (Home and End for the first and last), shows its Fan, LED and
+  total energy, coverage and source. The chart has an SVG title and
+  description, and each hour a text label.
+- **Source.** The caption names the source of the readings; simulated
+  telemetry is labelled as not hardware measurements.
+- **Errors.** A history response that is incomplete or inconsistent (a
+  missing or misaligned hour, a value out of range, a total that is not
+  Fan + LED) is not drawn; the chart says why, and the figures above are
+  unaffected. If a refresh fails, the earlier chart stays, dimmed, under an
+  "Out of date" note with the time it was received. A newly selected
+  device never shows the previous device's chart.
 
 The status line at the top of the page ("API online") is still the
 existing health check, run once when the page loads.
@@ -1901,7 +1934,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1832 tests in about 3½ minutes. The tests load
+The suite currently passes: 1866 tests in about 4 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

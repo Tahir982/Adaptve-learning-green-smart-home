@@ -1,4 +1,4 @@
-// Test only: browser scenarios for the Energy Analytics view (Task 15F-D).
+// Test only: browser scenarios for the Energy Analytics view (Tasks 15F-D to 15F-F).
 //
 // Each scenario loads the real dashboard (index.html and js/app.js) in an
 // iframe. fetch_stub.js routes the dashboard's fetch calls to FakeBackend
@@ -1007,6 +1007,673 @@ SCENARIOS.no_horizontal_overflow = async t => {
             t.ok(box.right <= doc.documentElement.clientWidth + 0.5 && part.scrollWidth <= part.clientWidth + 1,
                 `${width}px: ${part.className || part.tagName} fits (${Math.round(box.right)})`);
         });
+    }
+};
+
+// ---------- Task 15F-F: hourly energy chart ----------
+
+const FULL_DAY = "sim-full-day";
+const HISTORY_PATH = "/api/v1/energy/history";
+const historyOf = id => clone((FX.energy[id] || FX.summary_devices[id]).history.body);
+const pctText = value => (value < 100 && value > 99.95 ? "> 99.9 %" : `${value.toFixed(1)} %`);
+const UNREADABLE = "The backend returned a response in an unexpected format, so it was not used.";
+
+function trend(win) {
+    const doc = win.document;
+    const section = doc.getElementById("analyticsTrend");
+    const svg = doc.getElementById("analyticsTrendSvg");
+    const note = doc.getElementById("analyticsTrendOutdated");
+    const caption = doc.getElementById("analyticsTrendCaption");
+    const detail = doc.getElementById("analyticsTrendDetail");
+    const heightOf = (group, selector) => {
+        const rect = group.querySelector(selector);
+        return rect ? Number(rect.getAttribute("height")) : null;
+    };
+    const facts = {};
+    detail.querySelectorAll(".trend-detail-facts > div").forEach(row => {
+        facts[row.querySelector("dt").textContent] = row.querySelector("dd").textContent;
+    });
+    return {
+        state: section.dataset.state,
+        outdated: note.hidden ? null : note.textContent,
+        dimmed: section.dataset.outdated || null,
+        emptyShown: !doc.getElementById("analyticsTrendEmpty").hidden,
+        visible: Object.fromEntries(["analyticsTrendEmpty", "analyticsTrendLegend", "analyticsTrendCaption", "analyticsTrendDetail"]
+            .map(id => [id, win.getComputedStyle(doc.getElementById(id)).display !== "none"])),
+        emptyTitle: doc.getElementById("analyticsTrendEmptyTitle").textContent,
+        emptyText: doc.getElementById("analyticsTrendEmptyText").textContent,
+        svg: Boolean(svg),
+        legend: !doc.getElementById("analyticsTrendLegend").hidden,
+        unit: svg ? svg.querySelector(".trend-axis-unit").textContent : null,
+        times: svg ? [...svg.querySelectorAll(".trend-time")].map(text => text.textContent) : [],
+        buckets: svg ? [...svg.querySelectorAll(".trend-bucket")].map(group => ({
+            label: group.getAttribute("aria-label"),
+            role: group.getAttribute("role"),
+            state: group.dataset.state,
+            tabindex: group.getAttribute("tabindex"),
+            active: group.classList.contains("is-active"),
+            fan: heightOf(group, ".trend-bar--fan"),
+            led: heightOf(group, ".trend-bar--led"),
+            zero: Boolean(group.querySelector(".trend-zero")),
+            none: Boolean(group.querySelector(".trend-none")),
+            width: Number(group.querySelector(".trend-hit").getAttribute("width")),
+            cells: Object.fromEntries([...group.querySelectorAll(".trend-cell")].map(cell =>
+                [cell.dataset.appliance, cell.getAttribute("class").replace("trend-cell trend-cell--", "")]))
+        })) : [],
+        caption: caption.hidden ? null : [...caption.children].map(line => line.textContent),
+        detail: detail.hidden ? null : {
+            time: detail.querySelector(".trend-detail-time").textContent,
+            note: detail.querySelector(".trend-detail-note") ? detail.querySelector(".trend-detail-note").textContent : null,
+            facts
+        }
+    };
+}
+
+// Oldest first, as drawn.
+const drawnItems = body => body.items.slice().reverse();
+
+function expectChartError(t, chart, text, label) {
+    t.eq(chart.state, "error", `${label}: chart error state`);
+    t.eq(chart.visible, { analyticsTrendEmpty: true, analyticsTrendLegend: false, analyticsTrendCaption: false, analyticsTrendDetail: false },
+        `${label}: only the message is visible`);
+    t.eq(chart.svg, false, `${label}: nothing drawn`);
+    t.eq(chart.emptyTitle, "Hourly energy not available", `${label}: title`);
+    t.has(chart.emptyText, text, `${label}: reason`);
+    t.eq(chart.detail, null, `${label}: no details`);
+}
+
+async function keyOnChart(win, key) {
+    const svg = win.document.getElementById("analyticsTrendSvg");
+    svg.dispatchEvent(new win.KeyboardEvent("keydown", { key, bubbles: true }));
+    await settle();
+}
+
+SCENARIOS.history_valid_hourly_chart = async t => {
+    const win = await openDevice(FULL_DAY);
+    const body = historyOf(FULL_DAY);
+    const chart = trend(win);
+    t.eq(chart.state, "ready", "chart drawn");
+    t.ok(!chart.emptyShown && chart.legend, "placeholder hidden, legend shown");
+    t.eq(chart.visible, { analyticsTrendEmpty: false, analyticsTrendLegend: true, analyticsTrendCaption: true, analyticsTrendDetail: true },
+        "as rendered: chart, legend, caption and details visible");
+    t.eq(chart.buckets.length, body.items.length, "one bar per hourly bucket");
+    t.eq(chart.unit, "Wh", "energy axis in Wh");
+    const call = harness.backend.calls.find(c => c.path === HISTORY_PATH);
+    t.eq(call.params, { device_id: FULL_DAY, bucket: "1h" }, "selected device, hourly buckets, default 24 hours");
+    t.eq(harness.backend.calls.filter(c => c.path === HISTORY_PATH).length, 1, "one history request");
+    // Default details: the newest hour.
+    const newest = body.items[0];
+    t.eq(chart.buckets[chart.buckets.length - 1].active, true, "newest hour selected");
+    t.eq(chart.detail.facts.Fan, `${newest.appliances.Fan.energy_wh.toFixed(1)} Wh, ${pctText(newest.appliances.Fan.coverage_percent)} measured`, "newest Fan");
+    t.eq(chart.detail.facts.Total, `${newest.combined.energy_wh.toFixed(1)} Wh`, "newest total from combined");
+};
+
+SCENARIOS.history_fan_led_and_combined_values = async t => {
+    const win = await openDevice(FULL_DAY);
+    const items = drawnItems(historyOf(FULL_DAY));
+    await keyOnChart(win, "Home");
+    await keyOnChart(win, "ArrowRight");
+    await keyOnChart(win, "ArrowRight");
+    const chart = trend(win);
+    const item = items[2];
+    t.eq(chart.buckets[2].active, true, "third hour selected by keyboard");
+    t.eq(chart.detail.facts.Fan, `${item.appliances.Fan.energy_wh.toFixed(1)} Wh, ${pctText(item.appliances.Fan.coverage_percent)} measured`, "Fan energy");
+    t.eq(chart.detail.facts.Fan, "45.0 Wh, 100.0 % measured", "45 W held for a whole hour");
+    t.eq(chart.detail.facts.LED, "12.0 Wh, 100.0 % measured", "LED energy");
+    t.eq(chart.detail.facts.Total, `${item.combined.energy_wh.toFixed(1)} Wh`, "combined from the backend");
+    t.eq(chart.detail.facts.Total, "57.0 Wh", "Fan + LED");
+    t.eq(chart.detail.facts.Source, "Simulated", "source of the hour");
+    const bar = chart.buckets[2];
+    t.ok(Math.abs(bar.fan / bar.led - 45 / 12) < 0.05, `Fan and LED on one scale (${bar.fan} / ${bar.led})`);
+    const heights = chart.buckets.slice(1, -1).map(b => b.fan);
+    t.ok(heights.every(h => Math.abs(h - heights[0]) < 0.01), "equal hours have equal bars");
+    t.has(bar.label, "Fan 45.0 Wh, 100.0 % measured, LED 12.0 Wh, 100.0 % measured, total 57.0 Wh", "bar has a text label");
+};
+
+SCENARIOS.history_stacked_total_on_scale = async t => {
+    // The scale covers Fan + LED together, not the larger of the two.
+    const body = historyOf(FULL_DAY);
+    const item = body.items[3];
+    ["Fan", "LED"].forEach(name => {
+        item.appliances[name].energy_wh = 50;
+        item.appliances[name].energy_kwh = 0.05;
+    });
+    item.combined.energy_wh = 100;
+    item.combined.energy_kwh = 0.1;
+    harness.backend = new FakeBackend().route(HISTORY_PATH, ok(body));
+    const win = await openDevice(FULL_DAY);
+    const chart = trend(win);
+    const big = chart.buckets[chart.buckets.length - 4];
+    const normal = chart.buckets[2];
+    t.ok(Math.abs(big.fan - big.led) < 0.01, "equal Fan and LED, equal segments");
+    t.ok(Math.abs((big.fan + big.led) / (normal.fan + normal.led) - 100 / 57) < 0.02,
+        `stack heights proportional to Fan + LED (${big.fan + big.led} vs ${normal.fan + normal.led})`);
+};
+
+SCENARIOS.history_units_and_large_values = async t => {
+    const body = historyOf(FULL_DAY);
+    const item = body.items[3];
+    item.appliances.Fan.energy_wh = 1500;
+    item.appliances.Fan.energy_kwh = 1.5;
+    item.combined.energy_wh = 1500 + item.appliances.LED.energy_wh;
+    item.combined.energy_kwh = item.combined.energy_wh / 1000;
+    harness.backend = new FakeBackend().route(HISTORY_PATH, ok(body));
+    const win = await openDevice(FULL_DAY);
+    let chart = trend(win);
+    t.eq(chart.unit, "kWh", "kWh when an hour reaches 1,000 Wh");
+    await keyOnChart(win, "End");
+    for (let i = 0; i < 3; i += 1) await keyOnChart(win, "ArrowLeft");
+    chart = trend(win);
+    t.eq(chart.detail.facts.Fan, "1.500 kWh, 100.0 % measured", "same unit in the details");
+    t.eq(chart.detail.facts.LED, "0.012 kWh, 100.0 % measured", "LED in kWh too");
+    const others = chart.buckets.filter((b, i) => i !== chart.buckets.length - 4 && b.fan !== null);
+    t.ok(others.every(b => b.fan < chart.buckets[chart.buckets.length - 4].fan / 20), "one scale for every hour");
+};
+
+SCENARIOS.history_all_zero_measured = async t => {
+    const win = await openDevice("sim-all-off");
+    const chart = trend(win);
+    const items = drawnItems(historyOf("sim-all-off"));
+    t.eq(chart.state, "ready", "measured zero is drawn, not 'no data'");
+    items.forEach((item, i) => {
+        const measured = item.appliances.Fan.measured_seconds > 0;
+        t.eq(chart.buckets[i].zero, measured, `hour ${i}: zero marker only when measured`);
+        t.eq(chart.buckets[i].none, !measured, `hour ${i}: hatched only when not measured`);
+        t.eq([chart.buckets[i].fan, chart.buckets[i].led], [null, null], `hour ${i}: no energy bars`);
+    });
+    t.eq(chart.detail.facts.Fan.startsWith("0.0 Wh, "), true, "newest Fan: a measured zero");
+    t.eq(chart.detail.facts.Total, "0.0 Wh", "total zero");
+    t.ok(!/NaN|Infinity/.test(JSON.stringify(chart)), "no NaN on an all-zero scale");
+};
+
+SCENARIOS.history_small_values_visible = async t => {
+    let win = await openDevice("sim-tiny-01");
+    let chart = trend(win);
+    const tiny = chart.buckets.filter(b => b.fan !== null);
+    t.ok(tiny.length > 0 && tiny.every(b => b.fan >= 2), "tiny real values still drawn");
+    t.eq(chart.detail.facts.Total, "< 0.1 Wh", "not rounded to zero");
+    harness.backend = new FakeBackend();
+    const body = historyOf(FULL_DAY);
+    const item = body.items[4];
+    item.appliances.Fan.energy_wh = 0.0004;
+    item.appliances.Fan.energy_kwh = 0.0000004;
+    item.combined.energy_wh = 0.0004 + item.appliances.LED.energy_wh;
+    item.combined.energy_kwh = item.combined.energy_wh / 1000;
+    harness.backend.route(HISTORY_PATH, ok(body));
+    win = await openDevice(FULL_DAY);
+    chart = trend(win);
+    const bar = chart.buckets[chart.buckets.length - 5];
+    t.eq(bar.fan, 2, "a tiny value among large ones keeps a visible bar");
+    t.ok(bar.led > 2, "LED of that hour unchanged");
+};
+
+SCENARIOS.history_missing_appliance = async t => {
+    const win = await openDevice("sim-fan-only");
+    const chart = trend(win);
+    t.ok(chart.buckets.every(b => b.led === null && b.cells.LED === "none"), "LED never drawn, every LED cell 'not measured'");
+    t.eq(chart.detail.facts.LED, "Not measured", "LED not shown as 0");
+    t.has(chart.detail.facts.Total, "(Fan only; LED not measured)", "total says what it covers");
+    t.has(chart.buckets[chart.buckets.length - 1].label, "LED Not measured", "bar label");
+};
+
+SCENARIOS.history_zero_measured_seconds = async t => {
+    const win = await openDevice("sim-gaps-01");
+    const chart = trend(win);
+    const items = drawnItems(historyOf("sim-gaps-01"));
+    const gaps = items.map((item, i) => [item, i]).filter(([item]) => item.appliances.Fan.measured_seconds === 0);
+    t.ok(gaps.length > 5, "hours without readings in the real response");
+    gaps.forEach(([item, i]) => {
+        t.eq(item.combined.energy_wh, 0, "backend reports 0 Wh for an hour without readings");
+        t.eq(chart.buckets[i].none, true, `hour ${i}: shown as not measured`);
+        t.eq(chart.buckets[i].zero, false, `hour ${i}: no zero marker`);
+        t.eq(chart.buckets[i].state, "none", `hour ${i}: state`);
+        t.has(chart.buckets[i].label, "not measured", `hour ${i}: label`);
+    });
+    const index = gaps[gaps.length - 1][1];
+    await keyOnChart(win, "Home");
+    for (let i = 0; i < index; i += 1) await keyOnChart(win, "ArrowRight");
+    const detail = trend(win).detail;
+    t.eq([detail.facts.Fan, detail.facts.Total, detail.facts.Source], ["Not measured", "Not measured", "No readings"], "details: not measured");
+};
+
+SCENARIOS.history_gap_hours_exact = async t => {
+    // sim-gaps-01 is a fixed UTC day: hour 2 fully measured, hours 5, 9,
+    // 13 and 17 measured from :10 to :40, every other hour without readings.
+    const win = await openDevice("sim-gaps-01");
+    const chart = trend(win);
+    t.eq(chart.buckets.length, 24, "24 whole hours");
+    chart.buckets.forEach((bucket, hour) => {
+        const expected = hour === 2 ? "full" : ([5, 9, 13, 17].includes(hour) ? "partial" : "none");
+        t.eq(bucket.cells.Fan, expected, `hour ${hour}: Fan ${expected}`);
+        t.eq(bucket.cells.LED, "none", `hour ${hour}: LED not measured`);
+        t.eq(bucket.none, expected === "none", `hour ${hour}: hatched only without readings`);
+        t.eq(bucket.fan !== null, expected !== "none", `hour ${hour}: bar only when measured`);
+    });
+    t.ok(Math.abs(chart.buckets[2].fan / chart.buckets[5].fan - 2) < 0.01, "45 Wh bar twice the 22.5 Wh bar");
+    await keyOnChart(win, "Home");
+    await keyOnChart(win, "ArrowRight");
+    await keyOnChart(win, "ArrowRight");
+    t.eq(trend(win).detail.facts.Fan, "45.0 Wh, 100.0 % measured", "fully measured hour");
+    for (let i = 0; i < 3; i += 1) await keyOnChart(win, "ArrowRight");
+    t.eq(trend(win).detail.facts.Fan, "22.5 Wh, 50.0 % measured", "half-measured hour");
+    await keyOnChart(win, "ArrowRight");
+    t.eq(trend(win).detail.facts.Fan, "Not measured", "hour without readings");
+    t.eq(trend(win).detail.facts.Total, "Not measured", "no total for it");
+};
+
+SCENARIOS.history_partial_coverage = async t => {
+    const win = await openDevice("sim-gaps-01");
+    const chart = trend(win);
+    const items = drawnItems(historyOf("sim-gaps-01"));
+    const partial = items.map((item, i) => [item, i]).filter(([item]) =>
+        item.appliances.Fan.measured_seconds > 0 && item.appliances.Fan.unmeasured_seconds >= 0.5);
+    t.ok(partial.length > 0, "partly measured hours in the real response");
+    partial.forEach(([item, i]) => {
+        t.eq(chart.buckets[i].cells.Fan, "partial", `hour ${i}: Fan cell partly measured`);
+        t.ok(chart.buckets[i].fan > 0, `hour ${i}: measured energy still drawn`);
+    });
+    const [item, index] = partial[partial.length - 1];
+    await keyOnChart(win, "Home");
+    for (let i = 0; i < index; i += 1) await keyOnChart(win, "ArrowRight");
+    t.eq(trend(win).detail.facts.Fan,
+        `${item.appliances.Fan.energy_wh.toFixed(1)} Wh, ${pctText(item.appliances.Fan.coverage_percent)} measured`,
+        "coverage in the details");
+};
+
+SCENARIOS.history_partial_first_and_last_buckets = async t => {
+    const win = await openDevice(FULL_DAY);
+    const body = historyOf(FULL_DAY);
+    const items = drawnItems(body);
+    const chart = trend(win);
+    const full = chart.buckets[1].width;
+    [0, items.length - 1].forEach(i => {
+        const item = items[i];
+        const share = (Date.parse(item.period_end) - Date.parse(item.period_start)) / 3600000;
+        t.eq(item.is_partial, true, `bucket ${i} partial in the response`);
+        t.ok(Math.abs(chart.buckets[i].width - full * share) < 0.5, `bucket ${i}: width matches its share of the hour (${share.toFixed(2)})`);
+        t.has(chart.buckets[i].label, "part of the hour only", `bucket ${i}: label`);
+    });
+    const detail = chart.detail;
+    t.has(detail.note, "Part of the hour only: ", "newest hour marked partial");
+    t.has(detail.note, " is inside the 24-hour period.", "explains why");
+    t.ok(/^\d{1,2} [A-Z][a-z]{2}, \d{2}:\d{2}–\d{2}:\d{2} \(\d{2}:\d{2}–\d{2}:\d{2} UTC\)$/.test(detail.time), `hour shown in local time and UTC (${detail.time})`);
+};
+
+SCENARIOS.history_time_labels_and_timezone = async t => {
+    const win = await openDevice(FULL_DAY);
+    const chart = trend(win);
+    t.ok(chart.times.length >= 4, "time labels drawn");
+    t.ok(chart.times.every(text => /^(\d{2}:\d{2}|\d{1,2} [A-Z][a-z]{2})( UTC[+-]\d{2}:\d{2})?$/.test(text)), `label format (${chart.times.join(", ")})`);
+    t.eq(new Set(chart.times).size, chart.times.length, "no repeated label");
+    t.has(chart.caption[0], "Times in your browser's time zone, ", "time zone named");
+    t.ok(/\(UTC[+-]\d{2}:\d{2}/.test(chart.caption[0]), "UTC offset given");
+    t.has(chart.caption[0], "The backend groups readings into UTC hours", "UTC buckets explained");
+    t.ok(!/today/i.test(JSON.stringify(chart)), "never called today");
+    t.eq(win.document.getElementById("analyticsTrendTitle").textContent, "Hourly energy, last 24 hours", "title");
+};
+
+SCENARIOS.history_source_labels = async t => {
+    let win = await openDevice(FULL_DAY);
+    t.eq(trend(win).caption[1], "Simulated telemetry: these bars are not hardware measurements.", "simulated identified");
+    harness.backend = new FakeBackend();
+    win = await openDevice("sim-esp32-01");
+    const caption = trend(win).caption;
+    t.eq(caption[1], "From readings reported by an ESP32 device.", "ESP32 never called connected");
+    t.ok(!/connected|live|saving/i.test(caption.join(" ")), "no connection or savings claim");
+    harness.backend = new FakeBackend();
+    win = await openDevice("sim-mixed-01");
+    t.eq(trend(win).caption[1], "Readings from more than one source: esp32, simulated.", "mixed sources listed");
+    t.ok(win.document.getElementById("analyticsUciNote") !== null, "UCI forecast note kept separate");
+};
+
+SCENARIOS.history_empty_states = async t => {
+    let win = await openDevice(EMPTY);
+    let chart = trend(win);
+    t.eq(chart.state, "empty", "no readings at all");
+    t.eq(chart.emptyTitle, "No Fan or LED readings in the last 24 hours", "explained");
+    t.has(chart.emptyText, "not the same as zero use", "no reading is not zero");
+    t.eq(chart.svg, false, "no bars");
+    t.eq(chart.visible, { analyticsTrendEmpty: true, analyticsTrendLegend: false, analyticsTrendCaption: false, analyticsTrendDetail: false },
+        "as rendered: only the message");
+    harness.backend = new FakeBackend();
+    const body = historyOf(ROOM_1);
+    body.items = [];
+    body.pagination.returned = 0;
+    body.pagination.total = 0;
+    harness.backend.route(HISTORY_PATH, ok(body));
+    win = await openDevice(ROOM_1);
+    chart = trend(win);
+    t.eq([chart.state, chart.emptyTitle], ["empty", "No hourly data"], "empty history");
+    t.eq(ui(win).kpi.kpiCurrentPower.value, "57.0", "summary unaffected");
+};
+
+SCENARIOS.history_stale_telemetry = async t => {
+    const win = await openDevice(ROOM_2);
+    const chart = trend(win);
+    const items = drawnItems(historyOf(ROOM_2));
+    t.eq(ui(win).state, "stale", "status: stale telemetry");
+    t.eq(chart.state, "ready", "older readings still drawn");
+    t.eq(chart.buckets.slice(-2).map(b => b.none), [true, true], "recent hours not measured");
+    t.ok(chart.buckets.some(b => b.fan > 0), "older hours measured");
+    t.eq(chart.detail.facts.Fan, "Not measured", "newest hour: not measured");
+    t.eq(items[items.length - 1].appliances.Fan.measured_seconds, 0, "matches the response");
+};
+
+SCENARIOS.history_coverage_rounding_from_backend = async t => {
+    // The live backend returned coverage_percent 100.00000000000001 for a
+    // fully measured cut hour (floating-point division); it must be accepted.
+    const body = historyOf(FULL_DAY);
+    const oldest = body.items[body.items.length - 1];
+    oldest.appliances.Fan.coverage_percent = 100.00000000000001;
+    oldest.appliances.LED.coverage_percent = 100.00000000000001;
+    oldest.combined.lowest_coverage_percent = 100.00000000000001;
+    const summary = clone(summaryOf(FULL_DAY));
+    summary.appliances.Fan.coverage_percent = 100.00000000000001;
+    harness.backend = new FakeBackend()
+        .route(HISTORY_PATH, ok(body))
+        .route("/api/v1/energy/summary", ok(summary));
+    const win = await openDevice(FULL_DAY);
+    t.eq(trend(win).state, "ready", "history accepted");
+    t.ok(ui(win).kpis.every(value => value !== DASH), "summary accepted");
+    await keyOnChart(win, "Home");
+    t.has(trend(win).detail.facts.Fan, "100.0 % measured", "shown as 100.0 %");
+};
+
+SCENARIOS.history_invalid_timestamps = async t => {
+    const variants = {
+        "hours not UTC-aligned": body => {
+            // Every hour one minute late, otherwise consistent.
+            const shift = text => new Date(Date.parse(text) + 60000).toISOString();
+            const last = body.items.length - 1;
+            body.items.forEach((item, i) => {
+                item.bucket_start = shift(item.bucket_start);
+                item.bucket_end = shift(item.bucket_end);
+                if (i !== 0) item.period_end = shift(item.period_end);
+                if (i !== last) item.period_start = shift(item.period_start);
+            });
+            // The cut first and last hours change length by 60 s: keep
+            // their measured time consistent, so only the alignment is wrong.
+            ["Fan", "LED"].forEach(name => {
+                body.items[0].appliances[name].measured_seconds -= 60;
+                body.items[last].appliances[name].unmeasured_seconds += 60;
+            });
+        },
+        "offset instead of Z": body => {
+            body.items[3].bucket_end = body.items[3].bucket_end.replace("Z", "+00:00");
+        },
+        "missing hour": body => {
+            body.items.splice(5, 1);
+            body.pagination.returned -= 1;
+            body.pagination.total -= 1;
+        },
+        "wrong order": body => {
+            [body.items[4], body.items[5]] = [body.items[5], body.items[4]];
+        },
+        "partial flag wrong": body => { body.items[0].is_partial = false; },
+        "not a date": body => { body.items[2].period_start = "yesterday"; },
+        "local timezone": body => { body.timezone = "Asia/Karachi"; }
+    };
+    for (const [label, change] of Object.entries(variants)) {
+        const body = historyOf(FULL_DAY);
+        change(body);
+        harness.backend = new FakeBackend().route(HISTORY_PATH, ok(body));
+        const win = await openDevice(FULL_DAY);
+        expectChartError(t, trend(win), UNREADABLE, label);
+        t.eq(ui(win).kpi.kpiEnergy.unit, "kWh", `${label}: summary still shown`);
+    }
+};
+
+SCENARIOS.history_malformed_energy_values = async t => {
+    const variants = {
+        "negative energy": body => { body.items[2].appliances.Fan.energy_wh = -1; },
+        "energy as text": body => { body.items[2].appliances.LED.energy_wh = "12"; },
+        "coverage above 100": body => { body.items[2].appliances.Fan.coverage_percent = 120; },
+        "coverage 150": body => { body.items[2].appliances.Fan.coverage_percent = 150; },
+        "coverage past the rounding allowance": body => { body.items[2].appliances.Fan.coverage_percent = 100.000001; },
+        "combined coverage 150": body => { body.items[2].combined.lowest_coverage_percent = 150; },
+        "measured time does not add up": body => { body.items[2].appliances.Fan.unmeasured_seconds += 100; },
+        "combined is not Fan + LED": body => { body.items[2].combined.energy_wh += 5; },
+        "unknown source": body => { body.items[2].appliances.Fan.energy_wh_by_source = { solar: 45 }; },
+        "more pages": body => { body.pagination.has_more = true; }
+    };
+    for (const [label, change] of Object.entries(variants)) {
+        const body = historyOf(FULL_DAY);
+        change(body);
+        harness.backend = new FakeBackend().route(HISTORY_PATH, ok(body));
+        const win = await openDevice(FULL_DAY);
+        expectChartError(t, trend(win), UNREADABLE, label);
+    }
+};
+
+SCENARIOS.history_missing_fields = async t => {
+    const variants = {
+        "no timezone": body => { delete body.timezone; },
+        "no pagination": body => { delete body.pagination; },
+        "no LED": body => { delete body.items[1].appliances.LED; },
+        "no combined": body => { delete body.items[1].combined; },
+        "no partial flag": body => { delete body.items[1].is_partial; },
+        "no measured time": body => { delete body.items[1].appliances.Fan.measured_seconds; },
+        "no items": body => { delete body.items; }
+    };
+    for (const [label, change] of Object.entries(variants)) {
+        const body = historyOf(FULL_DAY);
+        change(body);
+        harness.backend = new FakeBackend().route(HISTORY_PATH, ok(body));
+        const win = await openDevice(FULL_DAY);
+        expectChartError(t, trend(win), UNREADABLE, label);
+    }
+};
+
+SCENARIOS.history_refresh_updates_chart = async t => {
+    const win = await openDevice(FULL_DAY);
+    const before = trend(win);
+    const body = historyOf(FULL_DAY);
+    const newest = body.items[0];
+    newest.appliances.Fan.energy_wh += 10;
+    newest.appliances.Fan.energy_kwh = newest.appliances.Fan.energy_wh / 1000;
+    newest.combined.energy_wh += 10;
+    newest.combined.energy_kwh = newest.combined.energy_wh / 1000;
+    harness.backend.route(HISTORY_PATH, ok(body));
+    await clickRefresh(win);
+    const after = trend(win);
+    t.eq(harness.backend.calls.filter(c => c.path === HISTORY_PATH).length, 2, "Refresh requests the history again");
+    t.eq(after.detail.facts.Total, `${newest.combined.energy_wh.toFixed(1)} Wh`, "chart shows the new response");
+    t.ok(after.detail.facts.Total !== before.detail.facts.Total, "value changed");
+    t.eq(after.outdated, null, "not out of date");
+};
+
+SCENARIOS.history_device_change = async t => {
+    const win = await openDevice(FULL_DAY);
+    await chooseDevice(win, "sim-fan-only");
+    const calls = harness.backend.calls.filter(c => c.path === HISTORY_PATH);
+    t.eq(calls.map(c => c.params.device_id), [FULL_DAY, "sim-fan-only"], "history for each selected device");
+    t.eq(calls[1].params.bucket, "1h", "hourly");
+    const chart = trend(win);
+    t.eq(chart.buckets.length, historyOf("sim-fan-only").items.length, "new device's buckets");
+    t.eq(chart.detail.facts.LED, "Not measured", "new device's data");
+};
+
+SCENARIOS.history_not_requested_on_overview = async t => {
+    const win = await openApp("#overview", { saved: ROOM_1 });
+    await wait(300);
+    t.eq(harness.backend.calls.filter(c => c.path === HISTORY_PATH).length, 0, "no history request on the Overview");
+    await navigate(win, "#energy");
+    await navigate(win, "#overview");
+    await wait(300);
+    t.eq(harness.backend.calls.filter(c => c.path === HISTORY_PATH).length, 1, "one request for one visit");
+};
+
+SCENARIOS.history_no_polling = async t => {
+    const win = await openDevice(FULL_DAY);
+    const count = harness.backend.calls.length;
+    await wait(1500);
+    t.eq(harness.backend.calls.length, count, "no request without a user action");
+    win.dispatchEvent(new win.Event("resize"));
+    await settle();
+    t.eq(harness.backend.calls.length, count, "resizing only redraws");
+    t.eq(trend(win).state, "ready", "chart redrawn after resize");
+};
+
+SCENARIOS.history_duplicate_requests_prevented = async t => {
+    harness.backend.holding = true;
+    const win = await openDevice(FULL_DAY);
+    await harness.backend.release(call => call.path === "/api/v1/devices");
+    await clickRefresh(win);
+    await clickRefresh(win);
+    await chooseDevice(win, FULL_DAY);
+    t.eq(harness.backend.calls.filter(c => c.path === HISTORY_PATH).length, 1, "one history request while loading");
+    harness.backend.holding = false;
+    await harness.backend.release();
+    t.eq(trend(win).state, "ready", "chart drawn once answered");
+};
+
+SCENARIOS.history_late_response_ignored = async t => {
+    harness.backend.holding = true;
+    harness.backend.ignoreAbort = true; // late answers do arrive
+    const win = await openDevice(FULL_DAY);
+    await harness.backend.release(call => call.path === "/api/v1/devices");
+    await chooseDevice(win, "sim-fan-only");
+    await harness.backend.release(call => call.params.device_id === "sim-fan-only");
+    await harness.backend.release(); // the first device's answers, late
+    const chart = trend(win);
+    t.eq(chart.detail.facts.LED, "Not measured", "chart of the device now selected");
+    t.eq(appState(win, "energyAnalytics.history.deviceId"), "sim-fan-only", "late history ignored");
+};
+
+SCENARIOS.history_navigation_while_pending = async t => {
+    harness.backend.holding = true;
+    const win = await openDevice(FULL_DAY);
+    await harness.backend.release(call => call.path === "/api/v1/devices");
+    await navigate(win, "#overview");
+    const call = harness.backend.calls.find(c => c.path === HISTORY_PATH);
+    t.eq(call.aborted, true, "pending history request cancelled");
+    t.eq(trend(win).svg, false, "nothing drawn");
+    await harness.backend.release();
+    harness.backend.holding = false;
+    await navigate(win, "#energy");
+    await harness.backend.release();
+    const chart = trend(win);
+    t.eq(chart.state, "ready", "loaded on return");
+    t.ok(chart.buckets.length > 0 && chart.buckets[0].width > 0, "drawn at the visible size");
+};
+
+SCENARIOS.history_http_errors = async t => {
+    const cases = {
+        403: [() => FX.errors["403"], "Access denied (HTTP 403)"],
+        404: [() => FX.errors["404"], "was not found (HTTP 404)"],
+        422: [() => FX.errors["422"], "invalid (HTTP 422)"],
+        "422 too many": [() => FX.errors["422_too_many"], "too many readings to process in one request (HTTP 422)"],
+        503: [() => FX.errors["503"], "The database is unavailable (HTTP 503)"],
+        network: [{ network: true }, "could not be reached"]
+    };
+    for (const [label, [spec, text]] of Object.entries(cases)) {
+        harness.backend = new FakeBackend().route(HISTORY_PATH, spec);
+        const win = await openDevice(FULL_DAY);
+        expectChartError(t, trend(win), text, `history ${label}`);
+        t.eq(ui(win).kpi.kpiEnergy.unit, "kWh", `history ${label}: summary still shown`);
+        t.has(ui(win).message, "energy history", `history ${label}: status names the history`);
+    }
+};
+
+SCENARIOS.history_failed_refresh_keeps_chart = async t => {
+    const win = await openDevice(FULL_DAY);
+    const before = trend(win);
+    harness.backend.route(HISTORY_PATH, () => FX.errors["503"]);
+    await clickRefresh(win);
+    const after = trend(win);
+    t.eq(after.buckets, before.buckets, "previous chart kept, not emptied");
+    t.eq(after.state, "ready", "still drawn");
+    t.has(after.outdated || "", "Out of date: this chart was received at ", "marked out of date");
+    t.eq(after.dimmed, "true", "dimmed");
+    t.eq(after.caption[2], before.caption[2], "last successful update time kept");
+    t.eq(ui(win).kpi.kpiEnergy.unit, "kWh", "summary refreshed and shown");
+    harness.backend.route(HISTORY_PATH, call => ok(historyOf(call.params.device_id)));
+    await clickRefresh(win);
+    t.eq([trend(win).outdated, trend(win).dimmed], [null, null], "cleared by a successful refresh");
+};
+
+SCENARIOS.history_new_device_never_shows_old_chart = async t => {
+    const win = await openDevice(FULL_DAY);
+    t.eq(trend(win).state, "ready", "first device drawn");
+    harness.backend.holding = true;
+    // Held answers keep the response chosen when the request was made.
+    harness.backend.route(HISTORY_PATH, () => FX.errors["503"]);
+    await chooseDevice(win, "sim-fan-only");
+    let chart = trend(win);
+    t.eq(chart.svg, false, "old chart removed at once");
+    t.eq([chart.state, chart.emptyTitle], ["loading", "Loading hourly energy..."], "loading shown");
+    t.eq(chart.detail, null, "no old details");
+    await harness.backend.release();
+    chart = trend(win);
+    expectChartError(t, chart, "HTTP 503", "new device failed");
+    t.eq(chart.outdated, null, "the old device's chart is not offered as out of date");
+};
+
+SCENARIOS.history_shown_when_summary_fails = async t => {
+    harness.backend.route("/api/v1/energy/summary", () => FX.errors["503"]);
+    const win = await openDevice(FULL_DAY);
+    t.eq(ui(win).kpis, [DASH, DASH, DASH, DASH], "no summary figures");
+    const chart = trend(win);
+    t.eq(chart.state, "ready", "history still drawn from its own response");
+    t.eq(chart.detail.facts.Total, `${historyOf(FULL_DAY).items[0].combined.energy_wh.toFixed(1)} Wh`, "real values only");
+};
+
+SCENARIOS.history_accessibility = async t => {
+    const win = await openDevice(FULL_DAY);
+    const doc = win.document;
+    const svg = doc.getElementById("analyticsTrendSvg");
+    const title = doc.getElementById(svg.getAttribute("aria-labelledby"));
+    const desc = doc.getElementById(svg.getAttribute("aria-describedby"));
+    t.eq(title && title.tagName.toLowerCase(), "title", "SVG title");
+    t.has(title.textContent, "Hourly Fan and LED energy, rolling 24 hours to ", "title text");
+    t.eq(desc && desc.tagName.toLowerCase(), "desc", "SVG description");
+    t.has(desc.textContent, "Use the arrow keys to move between hours.", "keyboard hint");
+    const chart = trend(win);
+    t.ok(chart.buckets.every(b => b.role === "img" && b.label.length > 10), "every hour has a text label");
+    t.eq(chart.buckets.filter(b => b.tabindex === "0").length, 1, "one tab stop for the chart");
+    const groups = svg.querySelectorAll(".trend-bucket");
+    groups[groups.length - 1].focus();
+    await keyOnChart(win, "ArrowLeft");
+    t.eq(doc.activeElement, groups[groups.length - 2], "arrow key moves focus");
+    t.eq(trend(win).buckets[groups.length - 2].tabindex, "0", "tab stop follows");
+    t.eq(trend(win).detail.time.length > 0, true, "details follow focus");
+    await keyOnChart(win, "Home");
+    t.eq(doc.activeElement, groups[0], "Home: first hour");
+    groups[3].dispatchEvent(new win.MouseEvent("mouseenter"));
+    await settle();
+    t.eq(trend(win).buckets[3].active, true, "hover shows an hour's details");
+    t.eq(doc.getElementById("analyticsTrendDetail").getAttribute("aria-live"), "polite", "details announced");
+};
+
+SCENARIOS.history_responsive_no_overflow = async t => {
+    for (const width of [1440, 768, 375]) {
+        harness.backend = new FakeBackend();
+        const win = await openDevice("sim-gaps-01", { width });
+        const doc = win.document;
+        t.eq(win.innerWidth, width, `${width}px: viewport`);
+        t.ok(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${width}px: no sideways scroll`);
+        const canvas = doc.getElementById("analyticsTrendChart").getBoundingClientRect();
+        const svg = doc.getElementById("analyticsTrendSvg").getBoundingClientRect();
+        t.ok(svg.right <= canvas.right + 0.5 && svg.width > 100, `${width}px: chart fits its card (${Math.round(svg.width)})`);
+        ["analyticsTrend", "analyticsTrendLegend", "analyticsTrendCaption", "analyticsTrendDetail"].forEach(id => {
+            const box = doc.getElementById(id).getBoundingClientRect();
+            t.ok(box.right <= doc.documentElement.clientWidth + 0.5, `${width}px: ${id} fits`);
+        });
+        const labels = [...doc.querySelectorAll("#analyticsTrendSvg .trend-time")]
+            .map(text => text.getBBox()).sort((a, b) => a.x - b.x);
+        t.ok(labels.length >= 2, `${width}px: time labels`);
+        labels.slice(1).forEach((box, i) => {
+            t.ok(labels[i].x + labels[i].width + 4 <= box.x, `${width}px: labels ${i} and ${i + 1} do not overlap`);
+        });
+        t.ok(labels.every(box => box.x >= 0 && box.x + box.width <= svg.width + 0.5), `${width}px: labels inside the chart`);
+        // No two pieces of text in the chart overlap (axis unit, ticks,
+        // coverage row names, time labels).
+        const texts = [...doc.querySelectorAll("#analyticsTrendSvg text")].map(text => ({ text: text.textContent, box: text.getBBox() }));
+        texts.forEach((a, i) => texts.slice(i + 1).forEach(b => {
+            const apart = a.box.x + a.box.width <= b.box.x || b.box.x + b.box.width <= a.box.x
+                || a.box.y + a.box.height <= b.box.y || b.box.y + b.box.height <= a.box.y;
+            t.ok(apart, `${width}px: "${a.text}" and "${b.text}" do not overlap`);
+        }));
     }
 };
 

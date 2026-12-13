@@ -500,19 +500,29 @@
                         <header class="module-header">
                             <span class="module-icon module-icon--blue"><svg class="icon"><use href="#i-chart"/></svg></span>
                             <div>
-                                <h3 id="analyticsTrendTitle">Energy trend</h3>
-                                <p>Fan and LED energy per interval for the selected period</p>
+                                <h3 id="analyticsTrendTitle">Hourly energy, last 24 hours</h3>
+                                <p>Fan and LED energy per hour from stored readings, over a rolling 24-hour period</p>
                             </div>
                         </header>
-                        <figure class="chart chart--trend">
+                        <p class="analytics-outdated" id="analyticsTrendOutdated" hidden></p>
+                        <figure class="chart chart--trend" id="analyticsTrendFigure">
                             <div class="chart-canvas chart-canvas--trend" id="analyticsTrendChart">
                                 <div class="empty-state" id="analyticsTrendEmpty">
                                     <svg class="icon"><use href="#i-chart"/></svg>
-                                    <p class="empty-title">No trend data yet</p>
-                                    <p class="empty-text">The chart will appear when a device is selected and telemetry is available.</p>
+                                    <p class="empty-title" id="analyticsTrendEmptyTitle">No trend data yet</p>
+                                    <p class="empty-text" id="analyticsTrendEmptyText">The chart will appear when a device is selected and telemetry is available.</p>
                                 </div>
                             </div>
+                            <div class="chart-legend trend-legend" id="analyticsTrendLegend" hidden>
+                                <span class="legend-item"><span class="legend-box legend-box--fan"></span>Fan</span>
+                                <span class="legend-item"><span class="legend-box legend-box--led"></span>LED</span>
+                                <span class="legend-item"><span class="legend-box legend-box--full"></span>Fully measured</span>
+                                <span class="legend-item"><span class="legend-box legend-box--partial"></span>Partly measured</span>
+                                <span class="legend-item"><span class="legend-box legend-box--none"></span>Not measured</span>
+                            </div>
+                            <figcaption class="trend-caption" id="analyticsTrendCaption" hidden></figcaption>
                         </figure>
+                        <div class="trend-detail" id="analyticsTrendDetail" aria-live="polite" hidden></div>
                     </section>
 
                     <div class="grid grid--analytics">

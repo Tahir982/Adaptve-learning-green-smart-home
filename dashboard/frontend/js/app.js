@@ -780,8 +780,9 @@ async function runAllDemos() {
 // view is shown, when the device changes and when Refresh is pressed;
 // never on the Overview, and there is no polling. Every response is
 // checked against the backend's response models and kept in memory only.
-// The summary fills the figures and the Fan/LED comparison (Task 15F-E);
-// history, recommendations and savings are not displayed yet. Nothing here
+// The summary fills the figures and the Fan/LED comparison (Task 15F-E),
+// the history the hourly chart (Task 15F-F); recommendations and savings
+// are not displayed yet. Nothing here
 // switches an appliance.
 
 const ENERGY_DEVICE_STORAGE_KEY = "greenSmartHome.energyAnalytics.deviceId";
@@ -811,6 +812,8 @@ const energyAnalytics = {
     data: null,            // { summary, history, recommendations }, in memory only
     lastSuccessAt: null,   // when this page received that data (browser clock)
     summary: null,         // { deviceId, body, receivedAt, outdated } shown in the figures
+    history: null,         // { deviceId, body, receivedAt, outdated, activeIndex, unit } in the chart
+    historyError: null,    // { deviceId, message } when the history could not be loaded
     needsRefresh: false,   // the last load failed: wait for Refresh
     request: null          // the load in progress, if any
 };
@@ -896,8 +899,10 @@ function isNonNegative(value) {
     return isFiniteNumber(value) && value >= 0;
 }
 
+// The backend's division can give 100.00000000000001 for a fully
+// measured period: allow floating-point excess, nothing more.
 function isPercent(value) {
-    return isFiniteNumber(value) && value >= 0 && value <= 100;
+    return isFiniteNumber(value) && value >= 0 && value <= 100 + 1e-9;
 }
 
 function isSourceList(value) {
@@ -946,20 +951,88 @@ function validateEnergySummary(body, deviceId) {
 }
 
 // GET /api/v1/energy/history -> EnergyHistoryResponse
+const UTC_STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const HOUR_MS = 60 * 60 * 1000;
+
+function parseUtcStamp(text) {
+    return isText(text) && UTC_STAMP.test(text) ? Date.parse(text) : NaN;
+}
+
+function isKnownSource(source) {
+    return source !== "mixed" && Object.prototype.hasOwnProperty.call(ENERGY_SOURCE_LABELS, source);
+}
+
+function isBucketEnergy(energy, seconds) {
+    return isPlainObject(energy)
+        && isNonNegative(energy.energy_wh)
+        && isNonNegative(energy.energy_kwh)
+        && isNonNegative(energy.measured_seconds)
+        && isNonNegative(energy.unmeasured_seconds)
+        && Math.abs(energy.measured_seconds + energy.unmeasured_seconds - seconds) < 0.01
+        && isOptional(energy.average_power_w, isNonNegative)
+        && isOptional(energy.coverage_percent, isPercent)
+        && isEnergyBySource(energy.energy_wh_by_source)
+        && Object.keys(energy.energy_wh_by_source).every(isKnownSource);
+}
+
+// One hour of the history; next: where the following (older) hour must end.
+function isEnergyBucket(item, periodStart, periodEnd, next) {
+    if (!isPlainObject(item)) return false;
+    const start = parseUtcStamp(item.bucket_start);
+    const end = parseUtcStamp(item.bucket_end);
+    const low = parseUtcStamp(item.period_start);
+    const high = parseUtcStamp(item.period_end);
+    if ([start, end, low, high].some(Number.isNaN)) return false;
+    const seconds = (high - low) / 1000;
+    const combined = item.combined;
+    return end - start === HOUR_MS
+        && start % HOUR_MS === 0                       // aligned to UTC hours
+        && high === next                               // contiguous, newest first
+        && low === Math.max(start, periodStart)
+        && high === Math.min(end, periodEnd)
+        && low < high
+        && item.is_partial === (low !== start || high !== end)
+        && isPlainObject(item.appliances)
+        && isBucketEnergy(item.appliances.Fan, seconds)
+        && isBucketEnergy(item.appliances.LED, seconds)
+        && isPlainObject(combined)
+        && isNonNegative(combined.energy_wh)
+        && isNonNegative(combined.energy_kwh)
+        && isOptional(combined.lowest_coverage_percent, isPercent)
+        && Math.abs(combined.energy_wh - item.appliances.Fan.energy_wh - item.appliances.LED.energy_wh)
+            <= 1e-6 * Math.max(1, combined.energy_wh);
+}
+
+// GET /api/v1/energy/history -> EnergyHistoryResponse. Every hour of the
+// period must be there, in order, with no gap.
 function validateEnergyHistory(body, deviceId) {
-    return isPlainObject(body)
+    if (!(isPlainObject(body)
         && body.success === true
         && body.device_id === deviceId
         && isEnergyPeriod(body.period)
+        && body.timezone === "UTC"
         && isPlainObject(body.filters)
         && body.filters.bucket === ENERGY_HISTORY_BUCKET
+        && body.filters.appliance_name === null
         && isPagination(body.pagination)
-        && Array.isArray(body.items)
-        && body.items.every(item => isPlainObject(item)
-            && isText(item.bucket_start)
-            && isText(item.bucket_end)
-            && typeof item.is_partial === "boolean"
-            && isPlainObject(item.appliances));
+        && Array.isArray(body.items))) {
+        return false;
+    }
+    const page = body.pagination;
+    if (page.offset !== 0 || page.has_more || page.returned !== body.items.length
+        || page.total !== body.items.length) {
+        return false;
+    }
+    const periodStart = parseUtcStamp(body.period.start_time);
+    const periodEnd = parseUtcStamp(body.period.end_time);
+    if (!(periodStart < periodEnd)) return false;
+    if (body.items.length === 0) return true;
+    let next = periodEnd;
+    for (const item of body.items) {
+        if (!isEnergyBucket(item, periodStart, periodEnd, next)) return false;
+        next = Date.parse(item.period_start);
+    }
+    return next === periodStart;
 }
 
 // GET /api/v1/energy/recommendations -> RecommendationResponse
@@ -1544,6 +1617,460 @@ function rememberKpiPlaceholders() {
     });
 }
 
+// ---------- Hourly energy chart (history) ----------
+//
+// GET /api/v1/energy/history?device_id=...&bucket=1h
+// (energy_monitoring_service.energy_history):
+// * items: every UTC hour (bucket_start to bucket_end) that overlaps the
+//   period, newest first. period_start/period_end is the part of the hour
+//   inside the period; is_partial says the two differ, which happens to
+//   the first and last hour of a rolling period.
+// * appliances.{Fan,LED}: the summary's energy fields for that part of the
+//   hour. measured_seconds 0 means no reading was held in it: its 0 Wh is
+//   "not measured", never zero use. energy_wh_by_source is keyed by the
+//   source of the readings that were held.
+// * combined: Fan + LED energy of the hour.
+// * timezone: "UTC" for hourly buckets. Labels use the browser's time zone,
+//   like every other time in the dashboard, and the caption names it.
+
+const TREND_SVG_ID = "analyticsTrendSvg";
+const TREND_PLACEHOLDER = {};
+
+function trendCoverage(energy) {
+    if (energy.measured_seconds <= 0) return "none";
+    // Less than half a second unmeasured counts as fully measured.
+    return energy.unmeasured_seconds < 0.5 ? "full" : "partial";
+}
+
+function trendBuckets(body) {
+    return body.items.slice().reverse().map(item => ({
+        item,
+        start: Date.parse(item.bucket_start),
+        end: Date.parse(item.bucket_end),
+        low: Date.parse(item.period_start),
+        high: Date.parse(item.period_end),
+        Fan: item.appliances.Fan,
+        LED: item.appliances.LED
+    }));
+}
+
+function bucketMeasured(bucket) {
+    return ENERGY_APPLIANCES.some(name => isMeasured(bucket[name]));
+}
+
+// One scale for every hour and both appliances. Positive values smaller
+// than the step still get their own tick labels' precision.
+function trendScale(maxWh) {
+    const unit = maxWh >= 1000 ? "kWh" : "Wh";
+    const max = unit === "kWh" ? maxWh / 1000 : maxWh;
+    if (max <= 0) return { unit, top: 1, step: 0.5, digits: 1 };
+    const power = 10 ** Math.floor(Math.log10(max / 4));
+    const multiple = [1, 2, 2.5, 5, 10].find(m => max / (m * power) <= 4);
+    const step = multiple * power;
+    const top = Math.ceil(max / step - 1e-9) * step;
+    let digits = 0;
+    while (digits < 8 && Math.abs(Math.round(step * 10 ** digits) - step * 10 ** digits) > 1e-6) digits += 1;
+    return { unit, top, step, digits };
+}
+
+function localTime(ms) {
+    return new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+}
+
+function localDay(ms) {
+    return new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
+
+function utcTime(ms) {
+    return new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+}
+
+function utcOffset(ms) {
+    const minutes = -new Date(ms).getTimezoneOffset();
+    const sign = minutes < 0 ? "-" : "+";
+    const size = Math.abs(minutes);
+    return `UTC${sign}${String(Math.floor(size / 60)).padStart(2, "0")}:${String(size % 60).padStart(2, "0")}`;
+}
+
+function describeTimeZone(startMs, endMs) {
+    let zone = "";
+    try {
+        zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch (error) {
+        zone = "";
+    }
+    const first = utcOffset(startMs);
+    const last = utcOffset(endMs);
+    const offset = first === last ? first : `${first}, changing to ${last} during the period`;
+    return zone ? `${zone} (${offset})` : offset;
+}
+
+function describeTrendSources(buckets) {
+    const sources = new Set();
+    buckets.forEach(bucket => ENERGY_APPLIANCES.forEach(name =>
+        Object.keys(bucket[name].energy_wh_by_source).forEach(source => sources.add(source))));
+    const list = [...sources].sort();
+    if (list.length === 0) return "";
+    if (list.length > 1) return `Readings from more than one source: ${list.join(", ")}.`;
+    switch (list[0]) {
+        case "simulated": return "Simulated telemetry: these bars are not hardware measurements.";
+        case "esp32": return "From readings reported by an ESP32 device.";
+        default: return "From readings replayed from a dataset.";
+    }
+}
+
+function describeBucketTime(bucket) {
+    const day = localDay(bucket.start);
+    return `${day}, ${localTime(bucket.start)}–${localTime(bucket.end)}`
+        + ` (${utcTime(bucket.start)}–${utcTime(bucket.end)} UTC)`;
+}
+
+function describeBucketEnergy(energy, unit) {
+    if (!isMeasured(energy)) return "Not measured";
+    const coverage = energy.coverage_percent === null ? "n/a" : formatPercent(energy.coverage_percent);
+    return `${formatEnergy(energy, unit)} ${unit}, ${coverage} measured`;
+}
+
+function describeBucketTotal(bucket, unit) {
+    const measured = ENERGY_APPLIANCES.filter(name => isMeasured(bucket[name]));
+    if (measured.length === 0) return "Not measured";
+    const total = `${formatEnergy(bucket.item.combined, unit)} ${unit}`;
+    if (measured.length === 2) return total;
+    const missing = ENERGY_APPLIANCES.find(name => !measured.includes(name));
+    return `${total} (${measured[0]} only; ${missing} not measured)`;
+}
+
+function bucketAriaLabel(bucket, unit) {
+    const parts = [`${localTime(bucket.start)} to ${localTime(bucket.end)}`];
+    if (!bucketMeasured(bucket)) {
+        parts.push("not measured");
+    } else {
+        parts.push(`Fan ${describeBucketEnergy(bucket.Fan, unit)}`,
+            `LED ${describeBucketEnergy(bucket.LED, unit)}`,
+            `total ${describeBucketTotal(bucket, unit)}`);
+    }
+    if (bucket.item.is_partial) parts.push("part of the hour only");
+    return parts.join(", ");
+}
+
+function renderTrendDetail(bucket, unit) {
+    const detail = document.getElementById("analyticsTrendDetail");
+    const time = document.createElement("p");
+    time.className = "trend-detail-time";
+    time.textContent = describeBucketTime(bucket);
+    const children = [time];
+
+    if (bucket.item.is_partial) {
+        const note = document.createElement("p");
+        note.className = "trend-detail-note";
+        note.textContent = `Part of the hour only: ${localTime(bucket.low)}–${localTime(bucket.high)}`
+            + " is inside the 24-hour period.";
+        children.push(note);
+    }
+
+    const sources = new Set();
+    ENERGY_APPLIANCES.forEach(name => Object.keys(bucket[name].energy_wh_by_source).forEach(s => sources.add(s)));
+    const facts = document.createElement("dl");
+    facts.className = "facts facts--row trend-detail-facts";
+    facts.append(
+        comparisonFact("Fan", describeBucketEnergy(bucket.Fan, unit)),
+        comparisonFact("LED", describeBucketEnergy(bucket.LED, unit)),
+        comparisonFact("Total", describeBucketTotal(bucket, unit)),
+        comparisonFact("Source", sources.size === 0
+            ? "No readings"
+            : [...sources].sort().map(source => ENERGY_SOURCE_NAMES[source]).join(", "))
+    );
+    children.push(facts);
+    detail.replaceChildren(...children);
+    detail.hidden = false;
+}
+
+function setTrendActive(index, focus) {
+    const svg = document.getElementById(TREND_SVG_ID);
+    const shown = energyAnalytics.history;
+    if (!svg || !shown) return;
+    const groups = svg.querySelectorAll(".trend-bucket");
+    if (groups.length === 0) return;
+    const active = clamp(index, 0, groups.length - 1);
+    shown.activeIndex = active;
+    groups.forEach((group, position) => {
+        group.classList.toggle("is-active", position === active);
+        group.setAttribute("tabindex", position === active ? "0" : "-1");
+    });
+    const buckets = trendBuckets(shown.body);
+    renderTrendDetail(buckets[active], shown.unit);
+    if (focus) groups[active].focus();
+}
+
+function onTrendKey(event) {
+    const shown = energyAnalytics.history;
+    if (!shown || typeof shown.activeIndex !== "number") return;
+    const last = shown.body.items.length - 1;
+    const moves = {
+        ArrowLeft: shown.activeIndex - 1,
+        ArrowRight: shown.activeIndex + 1,
+        Home: 0,
+        End: last
+    };
+    if (!(event.key in moves)) return;
+    event.preventDefault();
+    setTrendActive(moves[event.key], true);
+}
+
+// Labels every k hours so they never overlap; a label at local midnight
+// shows the date instead.
+function trendLabels(buckets, periodStart, hourWidth) {
+    const every = [1, 2, 3, 4, 6, 12].find(k => hourWidth * k >= 46) || 24;
+    const inside = buckets.filter(bucket => bucket.start >= periodStart);
+    const local = inside.filter(bucket => {
+        const date = new Date(bucket.start);
+        return date.getMinutes() === 0 && date.getHours() % every === 0;
+    });
+    const chosen = local.length > 0 ? local : inside.filter(bucket => (bucket.start / HOUR_MS) % every === 0);
+    const labels = chosen.map(bucket => {
+        const date = new Date(bucket.start);
+        const midnight = date.getHours() === 0 && date.getMinutes() === 0;
+        return { at: bucket.start, text: midnight ? localDay(bucket.start) : localTime(bucket.start) };
+    });
+    // A clock change can repeat a local time: name the offset then.
+    const texts = labels.map(label => label.text);
+    if (new Set(texts).size !== texts.length) {
+        labels.forEach(label => { label.text = `${label.text} ${utcOffset(label.at)}`; });
+    }
+    return labels;
+}
+
+function drawTrendChart(canvas, shown) {
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return false; // hidden view: drawn when shown
+
+    const body = shown.body;
+    const buckets = trendBuckets(body);
+    const periodStart = Date.parse(body.period.start_time);
+    const periodEnd = Date.parse(body.period.end_time);
+    const maxWh = Math.max(0, ...buckets.map(bucket => ENERGY_APPLIANCES
+        .filter(name => isMeasured(bucket[name]))
+        .reduce((sum, name) => sum + bucket[name].energy_wh, 0)));
+    const scale = trendScale(maxWh);
+    shown.unit = scale.unit;
+    const toUnit = wh => (scale.unit === "kWh" ? wh / 1000 : wh);
+
+    const pad = { left: 48, right: 10, top: 26, bottom: 58 };
+    const innerWidth = Math.max(width - pad.left - pad.right, 10);
+    const innerHeight = Math.max(height - pad.top - pad.bottom, 10);
+    const base = pad.top + innerHeight;
+    const x = ms => pad.left + ((ms - periodStart) / (periodEnd - periodStart)) * innerWidth;
+    const y = value => base - (value / scale.top) * innerHeight;
+    const heightOf = wh => {
+        if (wh <= 0) return 0;
+        return Math.max((toUnit(wh) / scale.top) * innerHeight, 2); // tiny values stay visible
+    };
+
+    const titleText = `Hourly Fan and LED energy, rolling 24 hours to ${formatStoredTime(body.period.end_time)}`;
+    const unmeasured = buckets.filter(bucket => !bucketMeasured(bucket)).length;
+    const partly = buckets.filter(bucket => bucketMeasured(bucket)
+        && ENERGY_APPLIANCES.some(name => trendCoverage(bucket[name]) !== "full")).length;
+    const largest = buckets.reduce((best, bucket) =>
+        (bucket.item.combined.energy_wh > best.item.combined.energy_wh ? bucket : best), buckets[0]);
+    const descText = `${buckets.length} hourly bars, energy in ${scale.unit}, Fan stacked below LED. `
+        + `${unmeasured} ${unmeasured === 1 ? "hour has" : "hours have"} no readings and `
+        + `${partly} ${partly === 1 ? "is" : "are"} only partly measured. `
+        + `Largest hour: ${localTime(largest.start)}, ${formatEnergy(largest.item.combined, scale.unit)} ${scale.unit}. `
+        + "Use the arrow keys to move between hours.";
+
+    const svg = svgElement("svg", {
+        id: TREND_SVG_ID,
+        width,
+        height,
+        viewBox: `0 0 ${width} ${height}`,
+        role: "group",
+        "aria-labelledby": "analyticsTrendSvgTitle",
+        "aria-describedby": "analyticsTrendSvgDesc"
+    });
+    svg.append(
+        svgElement("title", { id: "analyticsTrendSvgTitle" }, titleText),
+        svgElement("desc", { id: "analyticsTrendSvgDesc" }, descText)
+    );
+
+    const defs = svgElement("defs", {});
+    const pattern = svgElement("pattern", {
+        id: "analyticsTrendHatch", width: 6, height: 6,
+        patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"
+    });
+    pattern.appendChild(svgElement("line", { class: "trend-hatch-line", x1: 0, y1: 0, x2: 0, y2: 6 }));
+    defs.appendChild(pattern);
+    svg.appendChild(defs);
+
+    // Grid and energy axis
+    for (let i = 0; i * scale.step <= scale.top + scale.step / 2; i += 1) {
+        const tick = i * scale.step;
+        const ty = y(tick);
+        svg.appendChild(svgElement("line", { class: "chart-grid", x1: pad.left, x2: pad.left + innerWidth, y1: ty, y2: ty }));
+        svg.appendChild(svgElement("text", { x: pad.left - 8, y: ty + 4, "text-anchor": "end" },
+            formatNumber(tick, scale.digits)));
+    }
+    svg.appendChild(svgElement("text", { class: "trend-axis-unit", x: pad.left - 8, y: 10, "text-anchor": "end" }, scale.unit));
+
+    // Coverage rows under the bars
+    const rows = { Fan: base + 14, LED: base + 28 };
+    Object.entries(rows).forEach(([name, rowY]) => {
+        svg.appendChild(svgElement("text", { class: "trend-row-label", x: pad.left - 8, y: rowY + 6.5, "text-anchor": "end" }, name));
+    });
+
+    const bars = svgElement("g", { class: "trend-bars" });
+    buckets.forEach((bucket, index) => {
+        const x0 = x(bucket.low);
+        const x1 = x(bucket.high);
+        const gap = Math.min(1.5, (x1 - x0) * 0.15);
+        const bx = x0 + gap;
+        const bw = Math.max(x1 - x0 - 2 * gap, 1);
+        const group = svgElement("g", {
+            class: "trend-bucket",
+            tabindex: "-1",
+            role: "img",
+            "aria-label": bucketAriaLabel(bucket, scale.unit),
+            "data-index": index,
+            "data-state": bucketMeasured(bucket) ? "measured" : "none"
+        });
+        group.appendChild(svgElement("rect", {
+            class: "trend-hit", x: x0, y: pad.top, width: Math.max(x1 - x0, 1), height: innerHeight + 35
+        }));
+
+        if (!bucketMeasured(bucket)) {
+            group.appendChild(svgElement("rect", { class: "trend-none", x: bx, y: pad.top, width: bw, height: innerHeight }));
+        } else {
+            let top = base;
+            ENERGY_APPLIANCES.forEach(name => {
+                const energy = bucket[name];
+                if (!isMeasured(energy)) return;
+                const segment = Math.min(heightOf(energy.energy_wh), top - pad.top);
+                if (segment <= 0) return;
+                top -= segment;
+                group.appendChild(svgElement("rect", {
+                    class: `trend-bar trend-bar--${name.toLowerCase()}`, x: bx, y: top, width: bw, height: segment
+                }));
+            });
+            if (top === base) {
+                // Measured, and no energy: a marker on the axis, not a gap.
+                group.appendChild(svgElement("rect", { class: "trend-zero", x: bx, y: base - 1.5, width: bw, height: 1.5 }));
+            }
+        }
+
+        ENERGY_APPLIANCES.forEach(name => {
+            group.appendChild(svgElement("rect", {
+                class: `trend-cell trend-cell--${trendCoverage(bucket[name])}`,
+                "data-appliance": name, x: bx, y: rows[name], width: bw, height: 7, rx: 1
+            }));
+        });
+        group.addEventListener("mouseenter", () => setTrendActive(index, false));
+        group.addEventListener("focus", () => setTrendActive(index, false));
+        bars.appendChild(group);
+    });
+    svg.appendChild(bars);
+    svg.appendChild(svgElement("line", { class: "trend-axis", x1: pad.left, x2: pad.left + innerWidth, y1: base, y2: base }));
+
+    // Time labels
+    trendLabels(buckets, periodStart, innerWidth / 24).forEach(label => {
+        const lx = x(label.at);
+        const anchor = lx < pad.left + 18 ? "start" : (lx > pad.left + innerWidth - 18 ? "end" : "middle");
+        svg.appendChild(svgElement("line", { class: "trend-tick", x1: lx, x2: lx, y1: base, y2: base + 4 }));
+        svg.appendChild(svgElement("text", { class: "trend-time", x: lx, y: base + 52, "text-anchor": anchor }, label.text));
+    });
+
+    svg.addEventListener("keydown", onTrendKey);
+    const old = document.getElementById(TREND_SVG_ID);
+    if (old) old.remove();
+    canvas.appendChild(svg);
+    return true;
+}
+
+function setTrendEmpty(state, title, text) {
+    const section = document.getElementById("analyticsTrend");
+    section.dataset.state = state;
+    const old = document.getElementById(TREND_SVG_ID);
+    if (old) old.remove();
+    document.getElementById("analyticsTrendEmpty").hidden = false;
+    document.getElementById("analyticsTrendEmptyTitle").textContent = title;
+    document.getElementById("analyticsTrendEmptyText").textContent = text;
+    document.getElementById("analyticsTrendLegend").hidden = true;
+    document.getElementById("analyticsTrendCaption").hidden = true;
+    const detail = document.getElementById("analyticsTrendDetail");
+    detail.replaceChildren();
+    detail.hidden = true;
+}
+
+function renderEnergyHistory() {
+    const selected = energyAnalytics.selectedDeviceId;
+    const shown = energyAnalytics.history;
+    const current = shown && shown.deviceId === selected ? shown : null;
+    const failure = energyAnalytics.historyError;
+    const section = document.getElementById("analyticsTrend");
+    const outdated = document.getElementById("analyticsTrendOutdated");
+    outdated.hidden = !(current && current.outdated);
+    outdated.textContent = current && current.outdated
+        ? `Out of date: this chart was received at ${formatClock(current.receivedAt)} and could not be refreshed.`
+        : "";
+    if (current && current.outdated) section.dataset.outdated = "true";
+    else delete section.dataset.outdated;
+
+    if (!current) {
+        if (energyAnalytics.request && energyAnalytics.request.kind === "energy") {
+            setTrendEmpty("loading", "Loading hourly energy...", `Requesting the last 24 hours for ${selected}.`);
+        } else if (failure && failure.deviceId === selected) {
+            setTrendEmpty("error", "Hourly energy not available", failure.message);
+        } else {
+            setTrendEmpty("idle", TREND_PLACEHOLDER.title, TREND_PLACEHOLDER.text);
+        }
+        return;
+    }
+
+    const buckets = trendBuckets(current.body);
+    if (buckets.length === 0) {
+        setTrendEmpty("empty", "No hourly data", "The backend returned no hourly buckets for this period.");
+        return;
+    }
+    if (!buckets.some(bucketMeasured)) {
+        setTrendEmpty("empty", "No Fan or LED readings in the last 24 hours",
+            "Nothing is drawn: an hour without readings is not measured, which is not the same as zero use.");
+        return;
+    }
+
+    const canvas = document.getElementById("analyticsTrendChart");
+    document.getElementById("analyticsTrendEmpty").hidden = true;
+    if (!drawTrendChart(canvas, current)) return;
+    section.dataset.state = "ready";
+    document.getElementById("analyticsTrendLegend").hidden = false;
+
+    const caption = document.getElementById("analyticsTrendCaption");
+    const lines = [
+        `Times in your browser's time zone, ${describeTimeZone(buckets[0].low, buckets[buckets.length - 1].high)}. `
+            + "The backend groups readings into UTC hours; the first and last hours are cut to the 24-hour period, "
+            + "and time without readings is left unmeasured, not filled in.",
+        describeTrendSources(buckets),
+        `Chart received at ${formatClock(current.receivedAt)}.`
+    ].filter(Boolean);
+    caption.replaceChildren(...lines.map(text => {
+        const line = document.createElement("span");
+        line.textContent = text;
+        return line;
+    }));
+    caption.hidden = false;
+
+    const start = typeof current.activeIndex === "number" ? current.activeIndex : buckets.length - 1;
+    setTrendActive(start, false);
+}
+
+function renderEnergyData() {
+    renderEnergySummary();
+    renderEnergyHistory();
+}
+
+function rememberTrendPlaceholder() {
+    TREND_PLACEHOLDER.title = document.getElementById("analyticsTrendEmptyTitle").textContent;
+    TREND_PLACEHOLDER.text = document.getElementById("analyticsTrendEmptyText").textContent;
+}
+
 // ---------- Loading ----------
 
 function energyViewActive() {
@@ -1563,6 +2090,8 @@ function clearLoadedEnergy() {
     energyAnalytics.data = null;
     energyAnalytics.lastSuccessAt = null;
     energyAnalytics.summary = null;
+    energyAnalytics.history = null;
+    energyAnalytics.historyError = null;
 }
 
 // Use the fresh list: keep the current device, else the saved one, else
@@ -1593,7 +2122,7 @@ function applyDeviceList(list) {
     return notes.join(" ");
 }
 
-function showEnergyFailure(message, request) {
+function showEnergyFailure(message, request, historyError) {
     const sameDevice = energyAnalytics.lastSuccessAt
         && energyAnalytics.loadedDeviceId === energyAnalytics.selectedDeviceId;
     energyAnalytics.needsRefresh = true;
@@ -1608,6 +2137,18 @@ function showEnergyFailure(message, request) {
     const summary = energyAnalytics.summary;
     if (summary && !request.summaryReceived && summary.deviceId === energyAnalytics.selectedDeviceId) {
         summary.outdated = true;
+    }
+    // The same for the chart; without an earlier chart, the chart says why.
+    if (!request.historyReceived) {
+        const history = energyAnalytics.history;
+        if (history && history.deviceId === energyAnalytics.selectedDeviceId) {
+            history.outdated = true;
+        } else if (historyError && energyAnalytics.selectedDeviceId) {
+            energyAnalytics.historyError = {
+                deviceId: energyAnalytics.selectedDeviceId,
+                message: `${describeEnergyError(historyError, energyAnalytics.selectedDeviceId)}`
+            };
+        }
     }
 }
 
@@ -1647,7 +2188,7 @@ async function loadEnergyAnalytics(discover, manual = false) {
 
         const deviceId = energyAnalytics.selectedDeviceId;
         setAnalyticsStatus("loading", `Loading energy data for ${deviceId}...`);
-        renderEnergySummary();
+        renderEnergyData();
         const { data, failures } = await loadDeviceEnergy(deviceId, signal);
         if (energyAnalytics.request !== request) return;
 
@@ -1657,8 +2198,16 @@ async function loadEnergyAnalytics(discover, manual = false) {
             energyAnalytics.summary = { deviceId, body: data.summary, receivedAt: new Date(), outdated: false };
             request.summaryReceived = true;
         }
+        // The chart needs only the history, in the same way.
+        if (data.history) {
+            energyAnalytics.history = { deviceId, body: data.history, receivedAt: new Date(), outdated: false };
+            energyAnalytics.historyError = null;
+            request.historyReceived = true;
+        }
         if (failures.length > 0) {
-            showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request);
+            const historyFailure = failures.find(failure => failure.name === "history");
+            showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request,
+                historyFailure ? historyFailure.error : null);
             return;
         }
         energyAnalytics.loadedDeviceId = deviceId;
@@ -1670,13 +2219,13 @@ async function loadEnergyAnalytics(discover, manual = false) {
         if (manual) showNotification(`Energy data refreshed for ${deviceId}.`, "success");
     } catch (error) {
         if (energyAnalytics.request !== request || isAbortError(error)) return;
-        showEnergyFailure(describeEnergyError(error, energyAnalytics.selectedDeviceId), request);
+        showEnergyFailure(describeEnergyError(error, energyAnalytics.selectedDeviceId), request, error);
     } finally {
         if (energyAnalytics.request === request) {
             energyAnalytics.request = null;
             updateEnergyControls();
             renderLastEnergyUpdate();
-            renderEnergySummary();
+            renderEnergyData();
         }
     }
 }
@@ -1689,10 +2238,12 @@ function onEnergyViewChange() {
             cancelEnergyRequest();
             updateEnergyControls();
             setAnalyticsStatus("idle", "Loading stopped when you left this view. It continues when you return.");
-            renderEnergySummary();
+            renderEnergyData();
         }
         return;
     }
+    // A chart received while the view was hidden is drawn now that it has a size.
+    renderEnergyHistory();
     if (energyAnalytics.request || energyAnalytics.needsRefresh) return;
     if (!energyAnalytics.devices) {
         loadEnergyAnalytics(true);
@@ -1710,7 +2261,7 @@ function onEnergyDeviceChange(event) {
     clearLoadedEnergy();
     renderLastEnergyUpdate();
     saveEnergyDevice(deviceId);
-    renderEnergySummary();
+    renderEnergyData();
     loadEnergyAnalytics(false);
 }
 
@@ -1721,6 +2272,10 @@ function onEnergyRefresh() {
 
 function initializeEnergyAnalytics() {
     rememberKpiPlaceholders();
+    rememberTrendPlaceholder();
+    window.addEventListener("resize", () => {
+        if (energyViewActive()) renderEnergyHistory();
+    });
     document.getElementById("analyticsDevice").addEventListener("change", onEnergyDeviceChange);
     document.getElementById("analyticsRefresh").addEventListener("click", onEnergyRefresh);
     window.addEventListener("hashchange", onEnergyViewChange);

@@ -98,6 +98,39 @@ SCENARIOS = [
     "no_fabricated_zero_values",
     "tiny_values_not_rounded_to_zero",
     "no_horizontal_overflow",
+    # Task 15F-F: hourly energy chart
+    "history_valid_hourly_chart",
+    "history_fan_led_and_combined_values",
+    "history_stacked_total_on_scale",
+    "history_units_and_large_values",
+    "history_all_zero_measured",
+    "history_small_values_visible",
+    "history_missing_appliance",
+    "history_zero_measured_seconds",
+    "history_gap_hours_exact",
+    "history_partial_coverage",
+    "history_partial_first_and_last_buckets",
+    "history_time_labels_and_timezone",
+    "history_source_labels",
+    "history_empty_states",
+    "history_stale_telemetry",
+    "history_coverage_rounding_from_backend",
+    "history_invalid_timestamps",
+    "history_malformed_energy_values",
+    "history_missing_fields",
+    "history_refresh_updates_chart",
+    "history_device_change",
+    "history_not_requested_on_overview",
+    "history_no_polling",
+    "history_duplicate_requests_prevented",
+    "history_late_response_ignored",
+    "history_navigation_while_pending",
+    "history_http_errors",
+    "history_failed_refresh_keeps_chart",
+    "history_new_device_never_shows_old_chart",
+    "history_shown_when_summary_fails",
+    "history_accessibility",
+    "history_responsive_no_overflow",
 ]
 
 
@@ -148,12 +181,15 @@ def _response(http, path, params, status=200):
     return {"status": response.status_code, "body": response.json()}
 
 
-def _energy(http, device_id):
+def _energy(http, device_id, period=None):
+    """period: optional explicit {"start_time", "end_time"} for the summary
+    and history (the API's own parameters); default: the last 24 hours."""
+    period = period or {}
     return {
         "summary": _response(http, "/api/v1/energy/summary",
-                             {"device_id": device_id}),
+                             {"device_id": device_id, **period}),
         "history": _response(http, "/api/v1/energy/history",
-                             {"device_id": device_id, "bucket": "1h"}),
+                             {"device_id": device_id, "bucket": "1h", **period}),
         "recommendations": _response(http, "/api/v1/energy/recommendations",
                                      {"device_id": device_id}),
     }
@@ -248,9 +284,44 @@ def _summary_devices(db_path, now, http):
                     [now - timedelta(seconds=3), now - timedelta(seconds=2)],
                     appliances=(("Fan", 1, 0.1), ("LED", 1, 0.1)))
 
+    # Task 15F-F: both appliances measured at 0 W for 3 hours (measured
+    # zero).
+    off_hours = [now - timedelta(seconds=2 + 60 * k) for k in range(180, -1, -1)]
+    _store_readings(db_path, "sim-all-off", "All off", off_hours,
+                    appliances=(("Fan", 0, 0.0), ("LED", 0, 0.0)))
+    # Fan-only readings on a fixed UTC day, aligned to whole UTC hours, so
+    # the hours are the same whenever the tests run (see GAPS_*).
+    _store_readings(db_path, "sim-gaps-01", "Gaps", _gap_readings(),
+                    appliances=(("Fan", 1, 45.0),))
+
     devices = ["sim-full-day", "sim-fan-only", "sim-led-off", "sim-led-stale",
-               "sim-esp32-01", "sim-mixed-01", "sim-tiny-01"]
-    return {device: _energy(http, device) for device in devices}
+               "sim-esp32-01", "sim-mixed-01", "sim-tiny-01", "sim-all-off"]
+    result = {device: _energy(http, device) for device in devices}
+    result["sim-gaps-01"] = _energy(http, "sim-gaps-01", {
+        "start_time": utc_timestamp(GAPS_START),
+        "end_time": utc_timestamp(GAPS_START + timedelta(hours=24))})
+    return result
+
+
+# sim-gaps-01: a fixed UTC day, requested with that exact period (24 whole
+# UTC hours, none cut). Readings every 60 s (the backend's maximum gap);
+# each is held until the next, the last of a block for 60 s: hour 2 is
+# measured from :00 to the next :00 (fully), hours in GAPS_HALF from :10
+# to :40 (30 of 60 minutes), and other hours not at all. The device's
+# very last reading is never held, so a closing reading sits at the end
+# of the period (exclusive): it adds nothing inside the period.
+GAPS_START = datetime(2026, 1, 15, tzinfo=timezone.utc)
+GAPS_FULL = 2
+GAPS_HALF = (5, 9, 13, 17)
+
+
+def _gap_readings():
+    hour = timedelta(hours=1)
+    full = [GAPS_START + GAPS_FULL * hour + timedelta(minutes=m) for m in range(60)]
+    half = [GAPS_START + h * hour + timedelta(minutes=10 + m)
+            for h in GAPS_HALF for m in range(30)]
+    closing = [GAPS_START + timedelta(hours=24)]
+    return sorted(full + half + closing)
 
 
 def test_summary_fixtures_cover_the_cases(api_fixtures):
@@ -276,6 +347,70 @@ def test_summary_fixtures_cover_the_cases(api_fixtures):
     assert summary["sim-mixed-01"]["source_label"] == "mixed"
     room_2 = api_fixtures["energy"]["sim-room-02"]["summary"]["body"]["appliances"]
     assert room_2["Fan"]["current_power_w"] is None and room_2["LED"]["current_power_w"] is None
+
+
+def test_history_fixtures_cover_the_cases(api_fixtures):
+    """The real hourly responses behind the Task 15F-F browser scenarios."""
+    history = {device: energy["history"]["body"]
+               for device, energy in {**api_fixtures["energy"],
+                                      **api_fixtures["summary_devices"]}.items()}
+    full = history["sim-full-day"]
+    assert full["timezone"] == "UTC" and full["filters"]["bucket"] == "1h"
+    assert full["pagination"]["has_more"] is False
+    items = full["items"]                                 # newest first
+    assert len(items) == 25
+    assert items[0]["is_partial"] and items[-1]["is_partial"]
+    assert not any(item["is_partial"] for item in items[1:-1])
+    middle = items[5]["appliances"]
+    assert middle["Fan"]["energy_wh"] == pytest.approx(45.0)
+    assert middle["LED"]["energy_wh"] == pytest.approx(12.0)
+    assert middle["Fan"]["coverage_percent"] == pytest.approx(100.0)
+    assert items[0]["appliances"]["Fan"]["unmeasured_seconds"] > 0  # partly measured
+
+    off = [item for item in history["sim-all-off"]["items"]
+           if item["appliances"]["Fan"]["measured_seconds"] > 0]
+    assert off and all(item["combined"]["energy_wh"] == 0 for item in off)
+    gaps = history["sim-gaps-01"]["items"]
+    assert all(item["appliances"]["LED"]["measured_seconds"] == 0 for item in gaps)
+    empty = history["sim-empty-01"]["items"]
+    assert empty and all(item["combined"]["energy_wh"] == 0
+                         and item["appliances"]["Fan"]["measured_seconds"] == 0
+                         for item in empty)
+    tiny = [item for item in history["sim-tiny-01"]["items"]
+            if item["combined"]["energy_wh"] > 0]
+    assert tiny and all(item["combined"]["energy_wh"] < 0.05 for item in tiny)
+
+
+def test_gaps_fixture_is_deterministic(api_fixtures):
+    """sim-gaps-01 gives exactly the intended hours, whatever the time or
+    time zone of the run: one fully measured hour, four half-measured hours
+    and 19 hours without readings."""
+    body = api_fixtures["summary_devices"]["sim-gaps-01"]["history"]["body"]
+    assert body["period"]["start_time"] == "2026-01-15T00:00:00.000Z"
+    assert body["period"]["end_time"] == "2026-01-16T00:00:00.000Z"
+    items = list(reversed(body["items"]))                 # oldest first
+    assert len(items) == 24
+    assert not any(item["is_partial"] for item in items)
+    for index, item in enumerate(items):
+        fan = item["appliances"]["Fan"]
+        assert item["bucket_start"] == utc_timestamp(GAPS_START + timedelta(hours=index))
+        assert item["appliances"]["LED"]["measured_seconds"] == 0
+        if index == GAPS_FULL:
+            assert fan["measured_seconds"] == pytest.approx(3600)
+            assert fan["unmeasured_seconds"] == pytest.approx(0)
+            assert fan["energy_wh"] == pytest.approx(45.0)
+            assert fan["coverage_percent"] == pytest.approx(100.0)
+        elif index in GAPS_HALF:
+            assert fan["measured_seconds"] == pytest.approx(1800)
+            assert fan["energy_wh"] == pytest.approx(22.5)
+            assert fan["coverage_percent"] == pytest.approx(50.0)
+        else:
+            assert fan["measured_seconds"] == 0
+            assert fan["energy_wh"] == 0
+            assert fan["energy_wh_by_source"] == {}
+        assert item["combined"]["energy_wh"] == pytest.approx(fan["energy_wh"])
+    summary = api_fixtures["summary_devices"]["sim-gaps-01"]["summary"]["body"]
+    assert summary["appliances"]["Fan"]["measured_seconds"] == pytest.approx(3600 + 4 * 1800)
 
 
 def test_fixtures_are_real_backend_responses(api_fixtures):
