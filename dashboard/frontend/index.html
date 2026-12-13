@@ -535,6 +535,7 @@
                                 </div>
                                 <span class="chip chip--muted chip--persistent">Recommendation only</span>
                             </header>
+                            <p class="analytics-outdated" id="analyticsRecommendationsOutdated" hidden></p>
                             <div class="analytics-list" id="analyticsRecommendationList">
                                 <div class="empty-state">
                                     <svg class="icon"><use href="#i-info"/></svg>
@@ -557,6 +558,19 @@
                                 </div>
                                 <span class="chip chip--demo chip--persistent">Simulated &middot; not measured</span>
                             </header>
+                            <div class="savings-controls">
+                                <label class="field" for="analyticsSavingsDuration">
+                                    <span class="field-label">Simulation length</span>
+                                    <select class="field-control" id="analyticsSavingsDuration" disabled>
+                                        <option value="60" selected>60 minutes</option>
+                                    </select>
+                                </label>
+                                <p class="note savings-controls-note">
+                                    How long the hypothetical scenario lasts. The backend decides whether
+                                    anything can be simulated.
+                                </p>
+                            </div>
+                            <p class="analytics-outdated" id="analyticsSavingsOutdated" hidden></p>
                             <div class="analytics-list" id="analyticsSavingsResult">
                                 <div class="empty-state">
                                     <svg class="icon"><use href="#i-leaf"/></svg>

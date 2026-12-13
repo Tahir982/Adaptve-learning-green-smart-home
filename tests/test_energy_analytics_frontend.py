@@ -1,13 +1,14 @@
-"""Task 15F-D: Energy Analytics device selection and requests, tested in
-a real browser.
+"""Tasks 15F-D to 15F-G: Energy Analytics in a real browser (device
+selection and requests, figures, hourly chart, recommendations and the
+savings simulation).
 
 The dashboard's own index.html and js/app.js run in a headless Chrome or
 Edge. Only window.fetch is replaced (tests/frontend/fetch_stub.js), so
 the dashboard never reaches a backend. Every response the stub returns
 is a real response of this backend, produced here with FastAPI's
 TestClient against a temporary database (never the development
-database): device lists, summaries, histories, recommendations, and the
-real 403, 404, 422 and 503 error bodies.
+database): device lists, summaries, histories, recommendations, savings
+simulations, and the real 403, 404, 422 and 503 error bodies.
 
 The scenarios are in tests/frontend/energy_harness.js. If neither Chrome
 nor Edge is installed, these tests are skipped (set
@@ -31,7 +32,8 @@ from fastapi.testclient import TestClient
 
 from backend import main as backend
 from backend.database import connect, initialize_database, utc_timestamp
-from backend.services import energy_monitoring_service
+from backend.services import (
+    energy_monitoring_service, recommendation_service, savings_service)
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "dashboard" / "frontend"
@@ -131,6 +133,31 @@ SCENARIOS = [
     "history_shown_when_summary_fails",
     "history_accessibility",
     "history_responsive_no_overflow",
+    # Task 15F-G: recommendations and simulated savings
+    "advice_fan_recommendation",
+    "advice_led_recommendation",
+    "advice_both_appliances_recommended",
+    "advice_no_recommendation_multiple_reasons",
+    "advice_stale_and_missing_telemetry",
+    "advice_malformed_responses",
+    "advice_api_errors",
+    "advice_device_change_while_pending",
+    "advice_failed_refresh_keeps_previous",
+    "savings_fan_simulation",
+    "savings_led_simulation",
+    "savings_combined_fan_and_led",
+    "savings_no_valid_recommendation",
+    "savings_not_simulated_null_times",
+    "savings_malformed_responses",
+    "savings_api_errors",
+    "savings_duration_control",
+    "savings_invalid_duration_never_sent",
+    "savings_device_change_while_pending",
+    "savings_failed_refresh_and_failed_length",
+    "savings_leaving_view_stops_simulation",
+    "panels_one_request_set_per_refresh",
+    "panels_wording_and_accessibility",
+    "panels_responsive_no_overflow",
 ]
 
 
@@ -142,9 +169,11 @@ ON_BOTH = (("Fan", 1, 45.0), ("LED", 1, 12.0))
 
 
 def _store_readings(db_path, device_id, name, moments, appliances=ON_BOTH,
-                    source="simulated", first_sequence=0, register=True):
+                    source="simulated", first_sequence=0, register=True,
+                    light=455.0, occupancy=("Unoccupied", 0.02)):
     """Store readings as telemetry would: a sensor reading, its occupancy
-    result and one row per appliance given as (name, state, power_w)."""
+    result (status, P(occupied)) and one row per appliance given as
+    (name, state, power_w)."""
     with connect(db_path) as conn:
         if register:
             conn.execute("INSERT INTO devices (device_id, name, device_type) "
@@ -154,13 +183,13 @@ def _store_readings(db_path, device_id, name, moments, appliances=ON_BOTH,
             reading_id = conn.execute(
                 "INSERT INTO sensor_readings (device_id, sequence, "
                 "temperature, humidity, light, co2, received_at, source) "
-                "VALUES (?, ?, 21.8, 27.0, 455.0, 450.0, ?, ?)",
-                (device_id, sequence, stamp, source)).lastrowid
+                "VALUES (?, ?, 21.8, 27.0, ?, 450.0, ?, ?)",
+                (device_id, sequence, light, stamp, source)).lastrowid
             conn.execute(
                 "INSERT INTO occupancy_predictions (sensor_reading_id, "
                 "predicted_status, occupancy_probability, threshold, "
-                "model_name, created_at) VALUES (?, 'Unoccupied', 0.02, 0.6, "
-                "'test', ?)", (reading_id, stamp))
+                "model_name, created_at) VALUES (?, ?, ?, 0.6, 'test', ?)",
+                (reading_id, occupancy[0], occupancy[1], stamp))
             for appliance, state, power in appliances:
                 conn.execute(
                     "INSERT INTO appliance_readings (sensor_reading_id, "
@@ -181,11 +210,16 @@ def _response(http, path, params, status=200):
     return {"status": response.status_code, "body": response.json()}
 
 
+SAVINGS_PATH = "/api/v1/energy/savings-simulation"
+
+
 def _energy(http, device_id, period=None):
     """period: optional explicit {"start_time", "end_time"} for the summary
-    and history (the API's own parameters); default: the last 24 hours."""
+    and history (the API's own parameters); default: the last 24 hours.
+    The savings simulation uses the API's default length (60 minutes)."""
     period = period or {}
     return {
+        "savings-simulation": _response(http, SAVINGS_PATH, {"device_id": device_id}),
         "summary": _response(http, "/api/v1/energy/summary",
                              {"device_id": device_id, **period}),
         "history": _response(http, "/api/v1/energy/history",
@@ -217,6 +251,11 @@ def api_fixtures(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(backend, "settings", dataclasses.replace(
             backend.settings, db_path=db_path))
+        # Recommendations and simulations are evaluated at the time the
+        # readings were written for, so "recent" stays recent however long
+        # building the fixtures takes.
+        patch.setattr(recommendation_service, "utc_now", lambda: now)
+        patch.setattr(savings_service, "utc_now", lambda: now)
         http = _client()
         fixtures = {
             "devices": _response(http, "/api/v1/devices", {"limit": 1000}),
@@ -237,6 +276,16 @@ def api_fixtures(tmp_path_factory):
         # added after the device list above was read.
         for device_id, summary in _summary_devices(db_path, now, http).items():
             fixtures["summary_devices"][device_id] = summary
+        # Task 15F-G: devices for the recommendations and the simulation.
+        for device_id, energy in _advice_devices(db_path, now, http).items():
+            fixtures["summary_devices"][device_id] = energy
+        fixtures["savings_lengths"] = {
+            device: {str(minutes): _response(http, SAVINGS_PATH, {
+                "device_id": device, "duration_minutes": minutes})
+                for minutes in (15, 1440)}
+            for device in ("sim-room-01", "sim-room-02", "sim-led-off")}
+        fixtures["errors"]["422_simulation"] = _response(
+            http, SAVINGS_PATH, {"device_id": "sim-overpower-01"}, 422)
         fixtures["devices_all"] = _response(http, "/api/v1/devices", {"limit": 1000})
 
         # The Overview anomaly demo's two fixed readings (see app.js).
@@ -301,6 +350,27 @@ def _summary_devices(db_path, now, http):
         "start_time": utc_timestamp(GAPS_START),
         "end_time": utc_timestamp(GAPS_START + timedelta(hours=24))})
     return result
+
+
+def _advice_devices(db_path, now, http):
+    """Task 15F-G: readings every 30 s for 10 minutes up to 2 s before now
+    (the evaluation time), light 455 lux, P(occupied) 0.02 unless stated.
+    sim-led-off (Fan ON, LED OFF: Fan recommended), sim-fan-only (no LED
+    reading) and sim-room-01 (both ON: both recommended) come from the
+    devices above."""
+    recent = [now - timedelta(seconds=2 + s) for s in range(600, -1, -30)]
+    # LED ON, Fan OFF: the LED rule (stricter, needs P(unoccupied) 0.95).
+    _store_readings(db_path, "sim-led-rec", "LED only on", recent,
+                    appliances=(("Fan", 0, 0.0), ("LED", 1, 12.0)))
+    # Both ON, but only 5 minutes of readings, a dark room and a doubtful
+    # prediction: several reasons suppress both rules.
+    _store_readings(db_path, "sim-unsure-01", "Unsure room", recent[10:],
+                    light=120.0, occupancy=("Unoccupied", 0.35))
+    # A stored Fan power the simulation refuses (over 5000 W): HTTP 422.
+    _store_readings(db_path, "sim-overpower-01", "Over limit", recent,
+                    appliances=(("Fan", 1, 6000.0), ("LED", 0, 0.0)))
+    return {device: _energy(http, device)
+            for device in ("sim-led-rec", "sim-unsure-01")}
 
 
 # sim-gaps-01: a fixed UTC day, requested with that exact period (24 whole
@@ -413,6 +483,65 @@ def test_gaps_fixture_is_deterministic(api_fixtures):
     assert summary["appliances"]["Fan"]["measured_seconds"] == pytest.approx(3600 + 4 * 1800)
 
 
+def test_advice_fixtures_cover_the_cases(api_fixtures):
+    """The real responses behind the Task 15F-G browser scenarios."""
+    devices = {**api_fixtures["energy"], **api_fixtures["summary_devices"]}
+
+    def recommended(device):
+        body = devices[device]["recommendations"]["body"]
+        return sorted(item["appliance_name"] for item in body["recommendations"])
+
+    def savings(device):
+        return devices[device]["savings-simulation"]["body"]
+
+    assert recommended("sim-led-off") == ["Fan"]
+    assert recommended("sim-led-rec") == ["LED"]
+    assert recommended("sim-room-01") == ["Fan", "LED"]
+    assert recommended("sim-unsure-01") == []
+    unsure = devices["sim-unsure-01"]["recommendations"]["body"]
+    assert unsure["telemetry_status"] == "fresh"
+    for item in unsure["suppressed"]:
+        codes = [reason["code"] for reason in item["reasons"]]
+        assert {"confidence_below_threshold", "dark_room_occupancy_unreliable",
+                "insufficient_duration"} <= set(codes), codes
+        assert item["evidence"] is not None
+    led = devices["sim-led-rec"]["recommendations"]["body"]["recommendations"][0]
+    assert led["rule_id"] == "R2_LED_UNOCCUPIED"
+    assert led["required_unoccupied_probability"] == 0.95
+    assert len(led["limitations"]) == 2
+
+    fan = savings("sim-led-off")
+    assert fan["status"] == "simulated"
+    assert fan["totals"]["potential_savings"]["energy_wh"] == pytest.approx(45.0)
+    assert {a["appliance_name"]: a["status"] for a in fan["appliances"]} == {
+        "Fan": "simulated", "LED": "not_applicable_appliance_off"}
+    assert savings("sim-led-rec")["totals"]["potential_savings"]["energy_wh"] == pytest.approx(12.0)
+    both = savings("sim-room-01")
+    assert both["totals"]["appliances_switched_off_hypothetically"] == ["Fan", "LED"]
+    assert both["totals"]["potential_savings"]["energy_wh"] == pytest.approx(57.0)
+    # No valid recommendation: both left ON, the API's saving is 0 Wh.
+    kept = savings("sim-unsure-01")
+    assert kept["status"] == "baseline_only_no_valid_recommendation"
+    assert kept["totals"]["potential_savings"]["energy_wh"] == 0
+    assert all(a["potential_savings"] is None for a in kept["appliances"])
+    # Stale or no telemetry: nothing simulated, no times, no totals.
+    for device in ("sim-room-02", "sim-empty-01"):
+        body = savings(device)
+        assert body["status"] == "not_simulated"
+        assert (body["start"], body["end"], body["totals"]) == (None, None, None)
+        assert [n["appliance_name"] for n in body["not_simulated"]] == ["Fan", "LED"]
+    # Other lengths, and the API default.
+    lengths = api_fixtures["savings_lengths"]["sim-room-01"]
+    assert lengths["15"]["body"]["duration_minutes"] == 15
+    assert lengths["1440"]["body"]["totals"]["potential_savings"]["energy_wh"] == pytest.approx(57.0 * 24)
+    assert both["duration_minutes"] == 60
+    detail = api_fixtures["errors"]["422_simulation"]["body"]["detail"][0]
+    assert detail["type"] == "simulation_not_possible"
+    for body in (both, kept, savings("sim-room-02")):
+        assert (body["savings_type"], body["automatic_control"], body["stored"]) == (
+            "simulated_potential", False, False)
+
+
 def test_fixtures_are_real_backend_responses(api_fixtures):
     devices = api_fixtures["devices"]["body"]
     assert [d["device_id"] for d in devices["items"]] == [
@@ -445,20 +574,55 @@ def test_device_id_rule_matches_backend(energy_js):
 
 
 def test_only_the_four_read_only_endpoints(energy_js):
+    # Updated in Task 15F-G: a fifth read-only GET endpoint, the savings
+    # simulation (the four earlier ones are unchanged).
     paths = sorted(set(re.findall(r'"(/api/[^"?]*)"', energy_js)))
     assert paths == ["/api/v1/devices", "/api/v1/energy/history",
-                     "/api/v1/energy/recommendations", "/api/v1/energy/summary"]
+                     "/api/v1/energy/recommendations",
+                     "/api/v1/energy/savings-simulation", "/api/v1/energy/summary"]
     assert 'method: "GET"' in energy_js
-    for forbidden in ("POST", "savings-simulation", "7d", "innerHTML",
-                      "setTimeout", "setInterval"):
+    for forbidden in ("POST", "7d", "innerHTML", "setTimeout", "setInterval"):
         assert forbidden not in energy_js
     # Request parameters: no period override, so the default 24 hours.
     params = re.findall(r'\[\s*"/api/[^"]+",\s*(\{[^}]*\})', energy_js)
-    assert params == ["{ device_id: deviceId }",
+    assert params == ["{ device_id: deviceId, duration_minutes: minutes }",
+                      "{ device_id: deviceId }",
                       "{ device_id: deviceId, bucket: ENERGY_HISTORY_BUCKET }",
                       "{ device_id: deviceId }"]
     assert '"/api/v1/devices", { limit: DEVICE_LIST_LIMIT }' in energy_js
     assert not re.search(r"(start_time|end_time)\s*:", energy_js)
+
+
+def test_savings_request_sends_only_device_and_length(energy_js):
+    """Task 15F-G: never a recommendation, power value, state, confidence
+    or calculation from the browser; only the offered lengths, the API's
+    default first."""
+    from backend.api.savings_schemas import DEFAULT_DURATION_MINUTES
+    from backend.services.savings_simulation import (
+        MAX_DURATION_MINUTES, MIN_DURATION_MINUTES)
+    assert energy_js.count('"/api/v1/energy/savings-simulation"') == 1
+    assert ('["/api/v1/energy/savings-simulation", { device_id: deviceId, '
+            'duration_minutes: minutes },') in energy_js
+    assert f"const SAVINGS_DEFAULT_MINUTES = {DEFAULT_DURATION_MINUTES};" in energy_js
+    lengths = re.search(r"const SAVINGS_DURATIONS = \[([^\]]*)\];", energy_js).group(1)
+    lengths = [int(value) for value in lengths.split(",")]
+    assert DEFAULT_DURATION_MINUTES in lengths
+    assert all(MIN_DURATION_MINUTES <= value <= MAX_DURATION_MINUTES for value in lengths)
+    # The definition, then every call: the [path, params, check] entries
+    # above (twice) and the device list; nothing else is requested.
+    calls = re.findall(r"fetchEnergyApi\(([^)]*)\)", energy_js)
+    assert calls == ["path, params, signal", "path, params, signal",
+                     '"/api/v1/devices", { limit: DEVICE_LIST_LIMIT }, signal',
+                     "path, params, request.controller ? request.controller.signal : undefined"]
+
+
+def test_recommendation_rules_are_not_evaluated_in_the_browser(energy_js):
+    """Task 15F-G: the thresholds live in the backend only; the browser
+    never compares a confidence or coverage with a threshold."""
+    for threshold in ("0.8", "0.95", "400", "600"):
+        assert not re.search(rf"[<>]=?\s*{re.escape(threshold)}\b", energy_js), threshold
+    assert "required_unoccupied_probability <" not in energy_js
+    assert "lowest_unoccupied_probability >" not in energy_js
 
 
 def test_history_uses_hourly_buckets_over_default_24_hours(energy_js):

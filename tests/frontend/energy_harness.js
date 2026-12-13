@@ -1,4 +1,4 @@
-// Test only: browser scenarios for the Energy Analytics view (Tasks 15F-D to 15F-F).
+// Test only: browser scenarios for the Energy Analytics view (Tasks 15F-D to 15F-G).
 //
 // Each scenario loads the real dashboard (index.html and js/app.js) in an
 // iframe. fetch_stub.js routes the dashboard's fetch calls to FakeBackend
@@ -13,7 +13,8 @@ const STORAGE_KEY = "greenSmartHome.energyAnalytics.deviceId";
 const ROOM_1 = "sim-room-01";      // fresh simulated readings
 const ROOM_2 = "sim-room-02";      // readings 3 hours old; name contains HTML
 const EMPTY = "sim-empty-01";      // registered, no readings
-const ENERGY_PATHS = ["/api/v1/energy/summary", "/api/v1/energy/history", "/api/v1/energy/recommendations"];
+const SAVINGS_PATH = "/api/v1/energy/savings-simulation";
+const ENERGY_PATHS = ["/api/v1/energy/summary", "/api/v1/energy/history", "/api/v1/energy/recommendations", SAVINGS_PATH];
 const DASH = "\u2014";
 const KPI_IDS = ["kpiCurrentPower", "kpiEnergy", "kpiCoverage", "kpiSource"];
 
@@ -46,7 +47,13 @@ class FakeBackend {
             this.route(path, call => {
                 const id = call.params.device_id;
                 const device = FX.energy[id] || FX.summary_devices[id];
-                return device ? ok(device[name].body) : FX.errors["404"];
+                if (!device) return FX.errors["404"];
+                // Other simulation lengths: real responses for a few devices.
+                if (path === SAVINGS_PATH && call.params.duration_minutes !== "60") {
+                    const other = (FX.savings_lengths[id] || {})[call.params.duration_minutes];
+                    return other ? ok(other.body) : { status: 500, body: { detail: "No fixture for this length." } };
+                }
+                return ok(device[name].body);
             });
         }
     }
@@ -255,8 +262,9 @@ function expectEnergyCalls(t, calls, deviceId, label) {
     t.eq(calls.map(call => call.params), [
         { device_id: deviceId },
         { device_id: deviceId, bucket: "1h" },
-        { device_id: deviceId }
-    ], `${label}: query parameters (24-hour default period)`);
+        { device_id: deviceId },
+        { device_id: deviceId, duration_minutes: "60" }
+    ], `${label}: query parameters (24-hour default period, 60-minute simulation)`);
     t.ok(calls.every(call => call.method === "GET" && call.body === null), `${label}: GET without a body`);
     t.ok(calls.every(call => call.origin === API_ORIGIN), `${label}: sent to ${API_ORIGIN}`);
     t.ok(calls.every(call => call.signalled), `${label}: cancellable (AbortSignal)`);
@@ -431,7 +439,7 @@ SCENARIOS.energy_requests_success = async t => {
     t.eq(state.kpi.kpiCurrentPower.value, "57.0", "figures filled from the summary");
     t.eq(state.period, ["24h"], "only the 24-hour period");
     const data = appState(win, "energyAnalytics.data");
-    t.eq(Object.keys(data), ["summary", "history", "recommendations"], "all three responses kept in memory");
+    t.eq(Object.keys(data), ["summary", "history", "recommendations", "savings"], "all four responses kept in memory");
     t.eq(data.history.filters.bucket, "1h", "hourly history");
     t.eq(data.recommendations.automatic_control, false, "no automatic control");
 };
@@ -638,9 +646,9 @@ SCENARIOS.duplicate_refresh_prevented = async t => {
     win.onEnergyRefresh();
     win.dispatchEvent(new win.HashChangeEvent("hashchange"));
     await settle();
-    t.eq(harness.backend.energyCalls().length, 3, "one set of energy requests");
+    t.eq(harness.backend.energyCalls().length, ENERGY_PATHS.length, "one set of energy requests");
     await harness.backend.release();
-    t.eq(harness.backend.apiCalls().length, 4, "four requests in total");
+    t.eq(harness.backend.apiCalls().length, ENERGY_PATHS.length + 1, "device list and one set of energy requests");
     t.eq(ui(win).state, "ready", "completed");
 };
 
@@ -650,7 +658,7 @@ async function staleAfterChange(t, ignoreAbort) {
     const win = await openApp("#energy", { saved: ROOM_1 });
     await harness.backend.release(); // device list
     const first = harness.backend.energyCalls(ROOM_1);
-    t.eq(first.length, 3, "first device requests pending");
+    t.eq(first.length, ENERGY_PATHS.length, "first device requests pending");
     await chooseDevice(win, ROOM_2);
     if (!ignoreAbort) t.ok(first.every(call => call.aborted), "earlier requests aborted");
     await harness.backend.release(call => call.params.device_id === ROOM_2);
@@ -674,7 +682,7 @@ SCENARIOS.navigation_away_aborts_pending_requests = async t => {
     await harness.backend.release();
     const pending = harness.backend.energyCalls();
     await navigate(win, "#overview");
-    t.ok(pending.length === 3 && pending.every(call => call.aborted), "pending requests aborted");
+    t.ok(pending.length === ENERGY_PATHS.length && pending.every(call => call.aborted), "pending requests aborted");
     let state = ui(win);
     t.eq(state.state, "idle", "no loading state left behind");
     t.has(state.message, "Loading stopped when you left this view.", "explains the stop");
@@ -682,7 +690,7 @@ SCENARIOS.navigation_away_aborts_pending_requests = async t => {
     await harness.backend.release();
     t.eq(ui(win).state, "idle", "late answers change nothing");
     await navigate(win, "#energy");
-    const resumed = harness.backend.energyCalls().slice(3);
+    const resumed = harness.backend.energyCalls().slice(ENERGY_PATHS.length);
     expectEnergyCalls(t, resumed, ROOM_1, "resumed on return");
     t.eq(harness.backend.deviceCalls().length, 1, "device list not requested again");
     await harness.backend.release();
@@ -701,7 +709,7 @@ SCENARIOS.navigation_during_device_discovery = async t => {
     await harness.backend.release();
     await harness.backend.release();
     t.eq(ui(win).state, "ready", "completed");
-    t.eq(harness.backend.energyCalls().length, 3, "one set of energy requests");
+    t.eq(harness.backend.energyCalls().length, ENERGY_PATHS.length, "one set of energy requests");
 };
 
 SCENARIOS.failed_load_waits_for_manual_refresh = async t => {
@@ -1674,6 +1682,758 @@ SCENARIOS.history_responsive_no_overflow = async t => {
                 || a.box.y + a.box.height <= b.box.y || b.box.y + b.box.height <= a.box.y;
             t.ok(apart, `${width}px: "${a.text}" and "${b.text}" do not overlap`);
         }));
+    }
+};
+
+// ---------- Task 15F-G: recommendations and simulated savings ----------
+
+const RECS_PATH = "/api/v1/energy/recommendations";
+const deviceFx = id => FX.energy[id] || FX.summary_devices[id];
+const recsOf = id => deviceFx(id).recommendations.body;
+const savingsOf = id => deviceFx(id)["savings-simulation"].body;
+const FAN_REC = "sim-led-off";       // Fan ON, LED OFF: Fan recommended
+const LED_REC = "sim-led-rec";       // Fan OFF, LED ON: LED recommended
+const UNSURE = "sim-unsure-01";      // both ON, several reasons suppress both
+// Word boundaries: "not measured" followed by the code "savings_type: ..."
+// is not a claim.
+const FORBIDDEN_CLAIMS = /\b(actual savings?|measured savings?|real (energy )?(savings?|reduction)|achieved|automatically (switched|turned) off|has been switched off)\b/i;
+const LENGTHS = [["15", "15 minutes"], ["30", "30 minutes"], ["60", "1 hour (default)"], ["120", "2 hours"],
+    ["240", "4 hours"], ["480", "8 hours"], ["720", "12 hours"], ["1440", "24 hours"]];
+
+function defaultSavings(call) {
+    const id = call.params.device_id;
+    if (call.params.duration_minutes === "60") return ok(savingsOf(id));
+    return ok(FX.savings_lengths[id][call.params.duration_minutes].body);
+}
+
+function panelItems(root, selector) {
+    return [...root.querySelectorAll(selector)].map(item => {
+        const facts = {};
+        item.querySelectorAll("dl > div").forEach(row => {
+            facts[row.querySelector("dt").textContent] = row.querySelector("dd").textContent;
+        });
+        const rule = item.querySelector(".panel-rule");
+        return {
+            name: item.querySelector(".panel-item-name").textContent,
+            heading: item.querySelector(".panel-item-name").tagName,
+            kind: [...item.classList].map(name => name.split("--")[1]).find(Boolean),
+            badge: item.querySelector(".panel-badge").textContent,
+            rule: rule ? rule.textContent : null,
+            facts,
+            labels: [...item.querySelectorAll(".panel-label")].map(label => label.textContent),
+            reasons: [...item.querySelectorAll(".panel-reasons > li")].map(li => li.textContent),
+            codes: [...item.querySelectorAll(".panel-reasons code")].map(code => code.textContent),
+            limits: [...item.querySelectorAll(".panel-limits > li")].map(li => li.textContent),
+            text: item.textContent
+        };
+    });
+}
+
+function panels(win) {
+    const doc = win.document;
+    const snap = (sectionId, listId, outdatedId, itemSelector) => {
+        const section = doc.getElementById(sectionId);
+        const list = doc.getElementById(listId);
+        const outdated = doc.getElementById(outdatedId);
+        const status = list.querySelector(".panel-status");
+        const empty = list.querySelector(".empty-state");
+        return {
+            state: section.dataset.state,
+            busy: section.getAttribute("aria-busy") === "true",
+            outdated: section.dataset.outdated === "true",
+            outdatedText: outdated.hidden ? null : outdated.textContent,
+            status: status ? status.dataset.status : null,
+            statusTitle: status ? status.querySelector(".panel-status-title").textContent : null,
+            statusText: status ? status.querySelector(".panel-status-text").textContent : null,
+            emptyTitle: empty ? empty.querySelector(".empty-title").textContent : null,
+            emptyText: empty ? empty.querySelector(".empty-text").textContent : null,
+            items: panelItems(list, itemSelector),
+            resultText: list.textContent.replace(/\s+/g, " ").trim(),
+            text: section.textContent.replace(/\s+/g, " ").trim()
+        };
+    };
+    const select = doc.getElementById("analyticsSavingsDuration");
+    const result = doc.getElementById("analyticsSavingsResult");
+    const totals = result.querySelector(".sim-totals");
+    let totalFacts = null;
+    if (totals) {
+        totalFacts = {};
+        totals.querySelectorAll("dl > div").forEach(row => {
+            totalFacts[row.querySelector("dt").textContent] = row.querySelector("dd").textContent;
+        });
+    }
+    return {
+        rec: snap("analyticsRecommendations", "analyticsRecommendationList", "analyticsRecommendationsOutdated", ".advice-item"),
+        sav: {
+            ...snap("analyticsSavings", "analyticsSavingsResult", "analyticsSavingsOutdated", ".sim-item"),
+            duration: select.value,
+            durationDisabled: select.disabled,
+            options: [...select.options].map(option => [option.value, option.textContent]),
+            saving: totals ? totals.querySelector(".sim-saving-value").textContent : null,
+            totals: totalFacts,
+            totalsNote: totals && totals.querySelector(".panel-note") ? totals.querySelector(".panel-note").textContent : null,
+            flags: [...result.querySelectorAll(".sim-flags dd")].map(dd => dd.textContent),
+            meta: [...result.querySelectorAll(":scope > .panel-note")].map(note => note.textContent).join(" "),
+            assumptions: [...result.querySelectorAll(".sim-assumptions li")].map(li => li.textContent),
+            summary: result.querySelector(".sim-assumptions summary")
+                ? result.querySelector(".sim-assumptions summary").textContent : null
+        }
+    };
+}
+
+async function chooseLength(win, value) {
+    const select = win.document.getElementById("analyticsSavingsDuration");
+    select.value = value;
+    select.dispatchEvent(new win.Event("change", { bubbles: true }));
+    await settle();
+}
+
+function savingsCalls() {
+    return harness.backend.calls.filter(call => call.path === SAVINGS_PATH);
+}
+
+function expectNoClaims(t, p, label) {
+    const claim = `${p.rec.text} ${p.sav.text}`.match(FORBIDDEN_CLAIMS);
+    t.eq(claim && claim[0], null, `${label}: no claim of real, measured or automatic savings`);
+    t.ok(!/NaN|undefined|\[object/.test(`${p.rec.text} ${p.sav.text}`), `${label}: no broken values`);
+}
+
+function reasonTexts(reasons) {
+    return reasons.map(reason => `${reason.message} ${reason.code}`);
+}
+
+// ----- Recommendations -----
+
+SCENARIOS.advice_fan_recommendation = async t => {
+    const win = await openDevice(FAN_REC);
+    const p = panels(win);
+    const body = recsOf(FAN_REC);
+    const rec = body.recommendations[0];
+    t.eq(p.rec.state, "ready", "ready");
+    t.eq([p.rec.status, p.rec.statusTitle], ["fresh", "Telemetry is recent"], "telemetry status");
+    t.has(p.rec.statusText, "Newest reading less than a minute old, predicted Unoccupied (P(occupied) 0.02).",
+        "newest reading from the response");
+    t.eq(p.rec.items.map(item => [item.name, item.kind, item.badge, item.rule]), [
+        ["Fan", "suggested", "Switch-off suggested", "R1_FAN_UNOCCUPIED"],
+        ["LED", "suppressed", "No recommendation", "R2_LED_UNOCCUPIED"]
+    ], "Fan suggested, LED not");
+    const [fan, led] = p.rec.items;
+    t.eq(fan.facts, {
+        "Current power": "45.0 W",
+        "Unoccupied for": "10 min of the last 10 min",
+        "Occupancy confidence": "0.98 lowest (needs 0.80)",
+        "Evidence coverage": "100.0 %",
+        "Supporting readings": String(rec.supporting_readings),
+        "Estimated potential saving": "45.0 Wh per hour"
+    }, "Fan figures from the response");
+    t.has(fan.text, rec.reason, "the backend's own explanation");
+    t.eq(fan.limits, rec.limitations, "the backend's limitations");
+    t.has(fan.text, "an estimate from the current power, not a measurement", "estimate labelled");
+    t.has(fan.text, "Switching off is left to a person.", "suggestion only");
+    t.eq(led.labels, ["Reason"], "one reason");
+    t.eq(led.reasons, reasonTexts(body.suppressed[0].reasons), "LED reason from the response");
+    t.eq(led.codes, ["appliance_off"], "LED reason code");
+    t.eq(Object.keys(led.facts), ["Predictions cover", "Occupancy confidence", "Evidence coverage", "Supporting readings"],
+        "LED evidence shown");
+    t.has(p.rec.text, "No appliance is switched automatically.", "panel note kept");
+    expectNoClaims(t, p, "Fan");
+
+    // Evidence time to the second, never rounded down to whole minutes.
+    harness.backend = new FakeBackend();
+    const partial = clone(body);
+    partial.recommendations[0].unoccupied_duration_seconds = 596.4;
+    partial.recommendations[0].occupancy_coverage_percent = 99.4;
+    harness.backend.route(RECS_PATH, ok(partial));
+    const again = panels(await openDevice(FAN_REC)).rec.items[0];
+    t.eq([again.facts["Unoccupied for"], again.facts["Evidence coverage"]], ["9 min 56 s of the last 10 min", "99.4 %"],
+        "596.4 s shown as 9 min 56 s");
+};
+
+SCENARIOS.advice_led_recommendation = async t => {
+    const win = await openDevice(LED_REC);
+    const p = panels(win);
+    const rec = recsOf(LED_REC).recommendations[0];
+    t.eq(p.rec.items.map(item => [item.name, item.kind, item.rule]), [
+        ["Fan", "suppressed", "R1_FAN_UNOCCUPIED"],
+        ["LED", "suggested", "R2_LED_UNOCCUPIED"]
+    ], "LED suggested, Fan not");
+    const led = p.rec.items[1];
+    t.eq(led.facts["Current power"], "12.0 W", "LED power");
+    t.eq(led.facts["Occupancy confidence"], "0.98 lowest (needs 0.95)", "the stricter LED threshold, from the response");
+    t.eq(led.facts["Estimated potential saving"], "12.0 Wh per hour", "LED saving rate");
+    t.eq(led.limits, rec.limitations, "both limitations");
+    t.ok(led.limits.some(text => text.includes("LED itself")), "the LED's own light is named as a limitation");
+    t.eq(p.rec.items[0].codes, ["appliance_off"], "Fan already OFF");
+    expectNoClaims(t, p, "LED");
+};
+
+SCENARIOS.advice_both_appliances_recommended = async t => {
+    const win = await openDevice(ROOM_1);
+    const p = panels(win);
+    t.eq(p.rec.items.map(item => [item.name, item.badge]), [
+        ["Fan", "Switch-off suggested"], ["LED", "Switch-off suggested"]
+    ], "both suggested");
+    t.eq(p.rec.items.map(item => item.facts["Current power"]), ["45.0 W", "12.0 W"], "each appliance's power");
+    t.eq(p.rec.items.map(item => item.heading), ["H4", "H4"], "appliance headings");
+};
+
+SCENARIOS.advice_no_recommendation_multiple_reasons = async t => {
+    const win = await openDevice(UNSURE);
+    const p = panels(win);
+    const body = recsOf(UNSURE);
+    t.eq(p.rec.status, "fresh", "recent telemetry, yet nothing recommended");
+    t.eq(p.rec.items.map(item => [item.name, item.kind]), [["Fan", "suppressed"], ["LED", "suppressed"]], "both suppressed");
+    p.rec.items.forEach((item, index) => {
+        const reasons = body.suppressed[index].reasons;
+        t.ok(reasons.length >= 3, `${item.name}: several reasons in the response`);
+        t.eq(item.labels, [`Reasons (${reasons.length})`], `${item.name}: count shown`);
+        t.eq(item.reasons, reasonTexts(reasons), `${item.name}: every reason, message and code`);
+        t.eq(item.facts["Predictions cover"], "5 min of the last 10 min", `${item.name}: evidence duration`);
+        t.eq(item.facts["Evidence coverage"], "50.0 %", `${item.name}: coverage`);
+    });
+    t.eq(p.rec.items.map(item => item.facts["Occupancy confidence"]),
+        ["0.65 lowest (needs 0.80)", "0.65 lowest (needs 0.95)"], "confidence and each rule's threshold");
+    t.ok(!p.rec.text.includes("Switch-off suggested"), "no suggestion");
+    expectNoClaims(t, p, "suppressed");
+};
+
+SCENARIOS.advice_stale_and_missing_telemetry = async t => {
+    let win = await openDevice(ROOM_2);
+    let p = panels(win);
+    t.eq([p.rec.status, p.rec.statusTitle], ["stale", "Telemetry is out of date"], "stale telemetry");
+    t.has(p.rec.statusText, "too old to act on", "explained");
+    t.has(p.rec.statusText, "Newest reading 3 h old", "age from the response");
+    p.rec.items.forEach(item => {
+        t.eq(item.codes, ["telemetry_stale"], `${item.name}: stale reason`);
+        t.has(item.text, "No occupancy evidence was evaluated.", `${item.name}: no evidence invented`);
+        t.eq(item.facts, {}, `${item.name}: no figures`);
+    });
+    harness.backend = new FakeBackend();
+    win = await openDevice(EMPTY);
+    p = panels(win);
+    t.eq([p.rec.status, p.rec.statusTitle], ["no_readings", "No telemetry"], "no readings");
+    t.ok(!p.rec.statusText.includes("Newest reading"), "no newest reading claimed");
+    t.eq(p.rec.items.map(item => item.codes), [["no_readings"], ["no_readings"]], "no-readings reason");
+    expectNoClaims(t, p, "no telemetry");
+};
+
+async function badRecommendations(t, deviceId, mutate, label) {
+    harness.backend = new FakeBackend();
+    const body = clone(recsOf(deviceId));
+    mutate(body);
+    harness.backend.route(RECS_PATH, ok(body));
+    const win = await openDevice(deviceId);
+    const p = panels(win);
+    t.eq(p.rec.state, "error", `${label}: error state`);
+    t.eq(p.rec.emptyTitle, "Recommendations could not be loaded", `${label}: title`);
+    t.eq(p.rec.emptyText, "The backend returned a response in an unexpected format, so it was not used.", `${label}: reason`);
+    t.eq(p.rec.items.length + (p.rec.status ? 1 : 0), 0, `${label}: nothing shown from the response`);
+    t.eq(ui(win).message, "Could not load recommendations (unexpected format). Use Refresh to try again.", `${label}: status line`);
+    t.eq(p.sav.state, "ready", `${label}: the simulation is still shown`);
+}
+
+SCENARIOS.advice_malformed_responses = async t => {
+    const variants = [
+        [ROOM_1, body => { body.automatic_control = true; }, "automatic control"],
+        [ROOM_1, body => { body.recommendations[0].rule_id = "R2_LED_UNOCCUPIED"; }, "rule of the other appliance"],
+        [ROOM_1, body => { body.recommendations = body.recommendations.slice(1); }, "Fan missing"],
+        [ROOM_1, body => {
+            body.suppressed = [{ appliance_name: "Fan", rule_id: "R1_FAN_UNOCCUPIED", reasons: [{ code: "x", message: "y" }], evidence: null }];
+        }, "Fan both recommended and suppressed"],
+        [ROOM_1, body => { body.telemetry_status = "stale"; }, "recommendation on stale telemetry"],
+        [ROOM_1, body => { body.telemetry_status = "unknown"; }, "unknown telemetry status"],
+        [ROOM_1, body => { body.latest_reading = null; }, "no latest reading on fresh telemetry"],
+        [ROOM_1, body => { body.recommendations[0].lowest_unoccupied_probability = 1.5; }, "probability above 1"],
+        [ROOM_1, body => { body.recommendations[0].occupancy_coverage_percent = 150; }, "coverage 150"],
+        [ROOM_1, body => { body.recommendations[0].current_power_w = null; }, "power null"],
+        [ROOM_1, body => { body.recommendations[0].saving_type = "measured"; }, "saving type"],
+        [ROOM_1, body => { delete body.recommendations[0].limitations; }, "limitations missing"],
+        [ROOM_1, body => { body.device_id = ROOM_2; }, "another device"],
+        [ROOM_1, body => { delete body.recommendations; }, "recommendations missing"],
+        [FAN_REC, body => { body.suppressed[0].reasons = []; }, "suppressed without a reason"],
+        [FAN_REC, body => { delete body.suppressed[0].reasons[0].message; }, "reason without a message"],
+        [FAN_REC, body => { body.suppressed[0].evidence = { window_seconds: "600" }; }, "malformed evidence"]
+    ];
+    for (const [deviceId, mutate, label] of variants) await badRecommendations(t, deviceId, mutate, label);
+};
+
+const API_ERRORS = () => [
+    [FX.errors["403"], "Access denied (HTTP 403): the energy endpoints answer only on the computer running the backend."],
+    [FX.errors["404"], "Device sim-room-01 was not found (HTTP 404). Use Refresh to reload the device list."],
+    [FX.errors["422"], "The backend rejected the request as invalid (HTTP 422)."],
+    [FX.errors["503"], "The database is unavailable (HTTP 503). Try again later with Refresh."],
+    [{ network: true }, "The backend at http://127.0.0.1:8000 could not be reached. Check that it is running, then use Refresh."],
+    [{ status: 500, body: { detail: "Recommendation query failed." } }, "Unexpected response from the backend (HTTP 500)."]
+];
+
+SCENARIOS.advice_api_errors = async t => {
+    for (const [spec, message] of API_ERRORS()) {
+        harness.backend = new FakeBackend().route(RECS_PATH, spec);
+        const win = await openDevice(ROOM_1);
+        const p = panels(win);
+        const label = message.slice(0, 40);
+        t.eq([p.rec.state, p.rec.emptyTitle, p.rec.emptyText], ["error", "Recommendations could not be loaded", message],
+            `${label}: panel says why`);
+        t.eq(p.rec.items.length, 0, `${label}: nothing recommended`);
+        t.eq(p.sav.state, "ready", `${label}: simulation still shown`);
+        t.ok(ui(win).kpis.every(value => value !== DASH), `${label}: figures still shown`);
+        t.eq(trend(win).state, "ready", `${label}: chart still shown`);
+    }
+};
+
+SCENARIOS.advice_device_change_while_pending = async t => {
+    harness.backend.holding = true;
+    let win = await openDevice(ROOM_1);
+    await harness.backend.release(call => call.path === "/api/v1/devices");
+    const first = harness.backend.energyCalls(ROOM_1);
+    await chooseDevice(win, ROOM_2);
+    let p = panels(win);
+    t.ok(first.length === ENERGY_PATHS.length && first.every(call => call.aborted), "the first device's requests aborted");
+    t.eq([p.rec.state, p.sav.state], ["loading", "loading"], "loading for the new device");
+    t.ok(p.rec.busy && p.sav.busy, "panels marked busy");
+    await harness.backend.release(call => call.params.device_id === ROOM_2);
+    await harness.backend.release(); // late answers for sim-room-01
+    p = panels(win);
+    t.eq([p.rec.status, p.sav.status], ["stale", "not_simulated"], "results of the selected device");
+    t.ok(!p.rec.text.includes("Switch-off suggested"), "nothing recommended from sim-room-01");
+    t.eq(appState(win, "energyAnalytics.recommendations.deviceId"), ROOM_2, "kept for the selected device");
+
+    // A loaded device, then another: never the previous device's panels.
+    harness.backend = new FakeBackend();
+    win = await openDevice(ROOM_1);
+    t.eq(panels(win).rec.items[0].badge, "Switch-off suggested", "first device loaded");
+    harness.backend.holding = true;
+    await chooseDevice(win, ROOM_2);
+    p = panels(win);
+    t.eq([p.rec.state, p.rec.items.length, p.sav.state, p.sav.items.length], ["loading", 0, "loading", 0],
+        "previous device's results removed at once");
+    await harness.backend.release();
+    t.eq(panels(win).rec.status, "stale", "new device shown");
+};
+
+SCENARIOS.advice_failed_refresh_keeps_previous = async t => {
+    const win = await openDevice(ROOM_1);
+    const before = panels(win);
+    harness.backend.route(RECS_PATH, () => FX.errors["503"]);
+    await clickRefresh(win);
+    let p = panels(win);
+    t.eq(p.rec.state, "ready", "recommendations kept");
+    t.ok(p.rec.outdated, "marked out of date");
+    t.has(p.rec.outdatedText, "Out of date: these recommendations were received at", "note");
+    t.has(p.rec.outdatedText, "They may no longer apply.", "warns before acting");
+    t.eq(p.rec.items.map(item => item.text), before.rec.items.map(item => item.text), "the same recommendations");
+    t.ok(!p.sav.outdated, "the simulation was refreshed");
+    t.eq(ui(win).state, "stale", "status line names the failure");
+    t.has(ui(win).message, "recommendations (database unavailable, HTTP 503)", "failed request named");
+    harness.backend.route(RECS_PATH, () => ok(recsOf(ROOM_1)));
+    await clickRefresh(win);
+    p = panels(win);
+    t.eq([p.rec.outdated, p.rec.outdatedText], [false, null], "a successful refresh clears the note");
+};
+
+// ----- Simulated savings -----
+
+SCENARIOS.savings_fan_simulation = async t => {
+    const win = await openDevice(FAN_REC);
+    const p = panels(win);
+    const body = savingsOf(FAN_REC);
+    t.eq(p.sav.state, "ready", "ready");
+    t.eq(p.sav.status, "simulated", "status from the response");
+    t.eq(p.sav.statusTitle, "Simulated potential saving simulated", "status title and code");
+    t.eq(p.sav.statusText, "Hypothetical scenario: Fan switched off at the start of 1 h. Nothing was switched and nothing was measured.",
+        "what was simulated");
+    t.eq(p.sav.saving, "45.0 Wh (0.045 kWh)", "potential saving in Wh and kWh");
+    t.eq(p.sav.totals, {
+        "Baseline, left ON": "45.0 Wh (0.045 kWh)",
+        "Scenario with switch-off": "0.0 Wh (0.000 kWh)",
+        "Reduction": "100.0 %",
+        "Length": "1 h"
+    }, "totals");
+    t.eq(p.sav.items.map(item => [item.name, item.kind, item.badge, item.rule]), [
+        ["Fan", "simulated", "Switched off in the scenario", "R1_FAN_UNOCCUPIED"],
+        ["LED", "off", "Already OFF", null]
+    ], "appliances");
+    t.eq(p.sav.items[0].facts, {
+        "Assumed power": "45.0 W",
+        "Baseline, left ON": "45.0 Wh (0.045 kWh)",
+        "Scenario with switch-off": "0.0 Wh (0.000 kWh)",
+        "Potential saving": "45.0 Wh (0.045 kWh)",
+        "Reduction": "100.0 %"
+    }, "Fan figures");
+    t.eq(p.sav.items[1].codes, body.appliances[1].unavailable_reason, "LED: the response's reason codes");
+    t.eq(p.sav.items[1].reasons, ["The appliance is already OFF. appliance_off"], "with the backend's message");
+    t.eq(p.sav.flags, [
+        "Simulated potential, not measured savings_type: simulated_potential",
+        "None: no appliance is switched automatic_control: false",
+        "No: not saved or added to energy history stored: false"
+    ], "savings_type, automatic_control and stored shown and explained");
+    t.eq(p.sav.assumptions, body.assumptions, "the response's assumptions");
+    t.eq(p.sav.summary, `Simulation assumptions (${body.assumptions.length})`, "assumptions labelled");
+    t.has(p.sav.meta, "(1 h), from the newest reading that supports the recommendation.", "scenario period");
+    t.has(p.sav.meta, "evaluated the recommendations again at", "separate evaluation time explained");
+    expectNoClaims(t, p, "Fan simulation");
+};
+
+SCENARIOS.savings_led_simulation = async t => {
+    const win = await openDevice(LED_REC);
+    const p = panels(win).sav;
+    t.eq(p.statusText, "Hypothetical scenario: LED switched off at the start of 1 h. Nothing was switched and nothing was measured.", "LED switched off");
+    t.eq(p.saving, "12.0 Wh (0.012 kWh)", "LED saving");
+    t.eq(p.items.map(item => [item.name, item.kind, item.rule]), [["Fan", "off", null], ["LED", "simulated", "R2_LED_UNOCCUPIED"]], "appliances");
+    t.eq(p.items[1].facts["Assumed power"], "12.0 W", "LED power");
+};
+
+SCENARIOS.savings_combined_fan_and_led = async t => {
+    const win = await openDevice(ROOM_1);
+    const p = panels(win).sav;
+    t.eq(p.statusText, "Hypothetical scenario: Fan and LED switched off at the start of 1 h. Nothing was switched and nothing was measured.", "both");
+    t.eq(p.saving, "57.0 Wh (0.057 kWh)", "combined saving");
+    t.eq(p.totals["Baseline, left ON"], "57.0 Wh (0.057 kWh)", "combined baseline");
+    t.eq(p.items.map(item => item.facts["Potential saving"]), ["45.0 Wh (0.045 kWh)", "12.0 Wh (0.012 kWh)"], "each appliance");
+    t.eq(p.totalsNote, null, "no appliance left ON");
+};
+
+SCENARIOS.savings_no_valid_recommendation = async t => {
+    const win = await openDevice(UNSURE);
+    const p = panels(win);
+    const body = savingsOf(UNSURE);
+    const messages = new Map(recsOf(UNSURE).suppressed.flatMap(item => item.reasons).map(r => [r.code, r.message]));
+    t.eq(body.totals.potential_savings.energy_wh, 0, "fixture: the API's total saving is 0 Wh");
+    t.eq(p.sav.status, "baseline_only_no_valid_recommendation", "the API's status");
+    t.eq(p.sav.statusTitle, "No switch-off simulated baseline_only_no_valid_recommendation", "title and code");
+    t.eq(p.sav.statusText, "No appliance has a valid switch-off recommendation, so the scenario leaves every appliance ON. There is no potential saving to show.", "explained");
+    t.eq([p.sav.saving, p.sav.totals], [null, null], "no saving figure and no totals");
+    t.ok(!/Potential saving|Reduction|Scenario with switch-off/.test(p.sav.resultText), "no zero saving shown as a result");
+    t.eq(p.sav.items.map(item => [item.name, item.kind, item.badge]), [
+        ["Fan", "kept", "Left ON: no valid recommendation"], ["LED", "kept", "Left ON: no valid recommendation"]
+    ], "both left ON");
+    t.eq(p.sav.items[0].facts, { "Assumed power": "45.0 W", "Baseline, left ON": "45.0 Wh (0.045 kWh)" }, "Fan baseline only");
+    p.sav.items.forEach((item, index) => {
+        const codes = body.appliances[index].unavailable_reason;
+        t.eq(item.codes, codes, `${item.name}: the response's reasons`);
+        t.eq(item.reasons, codes.map(code => `${messages.get(code)} ${code}`), `${item.name}: with the backend's messages`);
+        t.eq(item.labels, ["Why there is no valid recommendation"], `${item.name}: labelled`);
+    });
+    t.has(p.sav.meta, "Scenario length: 1 h.", "length only (no switch-off time)");
+    expectNoClaims(t, p, "baseline only");
+};
+
+SCENARIOS.savings_not_simulated_null_times = async t => {
+    for (const [deviceId, code] of [[ROOM_2, "telemetry_stale"], [EMPTY, "no_readings"]]) {
+        harness.backend = new FakeBackend();
+        const win = await openDevice(deviceId);
+        const p = panels(win);
+        const body = savingsOf(deviceId);
+        t.eq([body.start, body.end, body.totals], [null, null, null], `${deviceId}: fixture has null times`);
+        t.eq(p.sav.state, "ready", `${deviceId}: shown, not an error`);
+        t.eq(p.sav.statusTitle, "Not simulated not_simulated", `${deviceId}: status`);
+        t.eq(p.sav.statusText, "No appliance could be simulated, so there is no scenario and no saving to show. The reasons are below.", `${deviceId}: explained`);
+        t.eq(p.sav.items.map(item => [item.name, item.kind, item.badge]), [
+            ["Fan", "none", "Not simulated"], ["LED", "none", "Not simulated"]
+        ], `${deviceId}: both not simulated`);
+        p.sav.items.forEach((item, index) => {
+            t.has(item.text, body.not_simulated[index].reason, `${deviceId} ${item.name}: backend reason`);
+            t.eq(item.codes, [code], `${deviceId} ${item.name}: recommendation reason`);
+        });
+        t.has(p.sav.meta, "No scenario was run, so it has no start or end time.", `${deviceId}: null times explained`);
+        t.ok(!/Wh|kWh|%/.test(p.sav.resultText), `${deviceId}: no energy or percentage shown`);
+        t.eq(p.sav.flags.length, 3, `${deviceId}: labels still shown`);
+    }
+};
+
+async function badSavings(t, deviceId, mutate, label) {
+    harness.backend = new FakeBackend();
+    const body = clone(savingsOf(deviceId));
+    mutate(body);
+    harness.backend.route(SAVINGS_PATH, ok(body));
+    const win = await openDevice(deviceId);
+    const p = panels(win);
+    t.eq([p.sav.state, p.sav.emptyTitle], ["error", "The simulation could not be loaded"], `${label}: error state`);
+    t.eq(p.sav.emptyText, "The backend returned a response in an unexpected format, so it was not used.", `${label}: reason`);
+    t.eq(p.sav.items.length + (p.sav.saving ? 1 : 0), 0, `${label}: nothing shown from the response`);
+    t.eq(ui(win).message, "Could not load savings simulation (unexpected format). Use Refresh to try again.", `${label}: status line`);
+    t.eq(p.rec.state, "ready", `${label}: recommendations still shown`);
+}
+
+SCENARIOS.savings_malformed_responses = async t => {
+    const variants = [
+        [ROOM_1, body => { body.savings_type = "measured"; }, "savings type"],
+        [ROOM_1, body => { body.automatic_control = true; }, "automatic control"],
+        [ROOM_1, body => { body.stored = true; }, "stored"],
+        [ROOM_1, body => { delete body.stored; }, "stored missing"],
+        [ROOM_1, body => { body.duration_minutes = 30; }, "another length"],
+        [ROOM_1, body => { body.appliances[0].duration_minutes = 30; }, "appliance length"],
+        [ROOM_1, body => { body.start = null; body.end = null; }, "null times on a simulated result"],
+        [ROOM_1, body => { body.totals = null; }, "totals missing"],
+        [ROOM_1, body => { body.totals.appliances_switched_off_hypothetically = ["Fan"]; }, "switched list disagrees"],
+        [ROOM_1, body => { body.totals.percentage_reduction = 150; }, "reduction 150 %"],
+        [ROOM_1, body => { body.totals.potential_savings.energy_wh = -1; }, "negative saving"],
+        [ROOM_1, body => { body.status = "not_simulated"; }, "status disagrees with appliances"],
+        [ROOM_1, body => { body.appliances[0].potential_savings = null; }, "simulated without a saving"],
+        [ROOM_1, body => { body.appliances[0].rule_id = "R2_LED_UNOCCUPIED"; }, "rule of the other appliance"],
+        [ROOM_1, body => { body.appliances = body.appliances.slice(0, 1); }, "LED missing"],
+        [ROOM_1, body => { body.device_id = ROOM_2; }, "another device"],
+        [ROOM_1, body => { body.assumptions = []; }, "no assumptions"],
+        [ROOM_2, body => { body.start = "2026-12-13T10:00:00Z"; }, "start time without a simulation"],
+        [ROOM_2, body => { delete body.end; }, "end missing (incomplete)"],
+        [ROOM_2, body => { body.totals = clone(savingsOf(ROOM_1).totals); }, "totals without a simulation"],
+        [ROOM_2, body => { body.status = "simulated"; }, "simulated with nothing simulated"],
+        [UNSURE, body => { body.appliances[0].optimized = { energy_wh: 0, energy_kwh: 0 }; }, "baseline-only with a scenario"],
+        [UNSURE, body => { body.appliances[0].unavailable_reason = null; }, "baseline-only without a reason"]
+    ];
+    for (const [deviceId, mutate, label] of variants) await badSavings(t, deviceId, mutate, label);
+};
+
+SCENARIOS.savings_api_errors = async t => {
+    const real422 = FX.errors["422_simulation"];
+    const errors = [...API_ERRORS(), [real422, `${real422.body.detail[0].msg} (HTTP 422)`]];
+    for (const [spec, message] of errors) {
+        harness.backend = new FakeBackend().route(SAVINGS_PATH, spec);
+        const win = await openDevice(ROOM_1);
+        const p = panels(win);
+        const label = message.slice(0, 40);
+        t.eq([p.sav.state, p.sav.emptyTitle, p.sav.emptyText], ["error", "The simulation could not be loaded", message],
+            `${label}: panel says why`);
+        t.eq(p.sav.saving, null, `${label}: no saving shown`);
+        t.eq(p.rec.state, "ready", `${label}: recommendations still shown`);
+    }
+    t.has(real422.body.detail[0].msg, "cannot be simulated", "real simulation_not_possible message");
+    harness.backend = new FakeBackend().route(SAVINGS_PATH, real422);
+    const win = await openDevice(ROOM_1);
+    t.eq(ui(win).message, "Could not load savings simulation (simulation not possible, HTTP 422). Use Refresh to try again.",
+        "status line names it");
+};
+
+SCENARIOS.savings_duration_control = async t => {
+    harness.backend.holding = true;
+    const win = await openDevice(ROOM_1);
+    let p = panels(win).sav;
+    t.eq(p.duration, "60", "the API default is selected");
+    t.eq(p.options, LENGTHS, "offered lengths");
+    t.ok(p.durationDisabled, "disabled while loading");
+    await harness.backend.release();
+    await harness.backend.release();
+    harness.backend.holding = false;
+    p = panels(win).sav;
+    t.ok(!p.durationDisabled, "enabled once loaded");
+    t.eq(p.saving, "57.0 Wh (0.057 kWh)", "60-minute result");
+
+    const before = harness.backend.calls.length;
+    await chooseLength(win, "1440");
+    const calls = harness.backend.calls.slice(before);
+    t.eq(calls.map(call => [call.path, call.params]), [[SAVINGS_PATH, { device_id: ROOM_1, duration_minutes: "1440" }]],
+        "only the simulation is requested again");
+    t.ok(calls.every(call => call.method === "GET" && call.body === null && call.paramNames.length === 2),
+        "a GET with the device and the length only");
+    p = panels(win).sav;
+    t.eq([p.state, p.saving, p.totals.Length], ["ready", "1,368.0 Wh (1.368 kWh)", "24 h"], "24-hour result");
+
+    // While a simulation is pending: loading, never the other length's result.
+    harness.backend.holding = true;
+    await chooseLength(win, "15");
+    p = panels(win).sav;
+    t.eq([p.state, p.busy, p.saving], ["loading", true, null], "loading, the 24-hour result removed");
+    t.has(p.emptyText, "simulating 15 min", "names the new length");
+    t.ok(!ui(win).refreshBusy, "the rest of the page is not reloading");
+    // A second change replaces the pending request.
+    await chooseLength(win, "60");
+    const pending = savingsCalls().slice(-2);
+    t.ok(pending[0].aborted && !pending[1].aborted, "the earlier simulation is cancelled");
+    await harness.backend.release();
+    harness.backend.holding = false;
+    p = panels(win).sav;
+    t.eq([p.duration, p.saving, p.totals.Length], ["60", "57.0 Wh (0.057 kWh)", "1 h"], "latest choice shown");
+    t.eq(harness.backend.energyCalls().filter(call => call.path !== SAVINGS_PATH).length, 3,
+        "summary, history and recommendations requested once");
+    t.eq(localStorage.length, 1, "the length is not stored");
+};
+
+SCENARIOS.savings_invalid_duration_never_sent = async t => {
+    harness.backend.holding = true;
+    const win = await openDevice(ROOM_1);
+    // While the full load runs, a change is refused.
+    await chooseLength(win, "15");
+    t.eq(panels(win).sav.duration, "60", "no change during a full load");
+    await harness.backend.release();
+    await harness.backend.release();
+    harness.backend.holding = false;
+    t.eq(savingsCalls().map(call => call.params.duration_minutes), ["60"], "only the default length requested");
+
+    const select = win.document.getElementById("analyticsSavingsDuration");
+    const before = harness.backend.calls.length;
+    for (const bad of ["0", "-15", "45", "1441", "2000", "abc", "15.5", "", "1e3"]) {
+        const option = win.document.createElement("option");
+        option.value = bad;
+        option.textContent = bad;
+        select.appendChild(option);
+        await chooseLength(win, bad);
+        t.eq(select.value, "60", `${JSON.stringify(bad)}: back to the current length`);
+        option.remove();
+    }
+    t.eq(harness.backend.calls.length, before, "no request with an invalid length");
+    t.eq(appState(win, "energyAnalytics.savingsMinutes"), 60, "length unchanged");
+    t.eq(panels(win).sav.saving, "57.0 Wh (0.057 kWh)", "result kept");
+};
+
+SCENARIOS.savings_device_change_while_pending = async t => {
+    for (const ignoreAbort of [false, true]) {
+        harness.backend = new FakeBackend();
+        const win = await openDevice(ROOM_1);
+        harness.backend.holding = true;
+        harness.backend.ignoreAbort = ignoreAbort;
+        await chooseLength(win, "15");
+        const pending = savingsCalls().pop();
+        await chooseDevice(win, ROOM_2);
+        if (!ignoreAbort) t.ok(pending.aborted, "simulation for the previous device aborted");
+        let p = panels(win);
+        t.eq([p.sav.state, p.sav.items.length], ["loading", 0], `${ignoreAbort}: nothing from the previous device`);
+        const room2 = harness.backend.energyCalls(ROOM_2).find(call => call.path === SAVINGS_PATH);
+        t.eq(room2.params, { device_id: ROOM_2, duration_minutes: "15" }, `${ignoreAbort}: the new device at the chosen length`);
+        await harness.backend.release(call => call.params.device_id === ROOM_2);
+        await harness.backend.release(); // the late answer for sim-room-01
+        p = panels(win);
+        t.eq([p.sav.status, p.sav.duration], ["not_simulated", "15"], `${ignoreAbort}: the selected device's result`);
+        t.eq(appState(win, "energyAnalytics.savings.deviceId"), ROOM_2, `${ignoreAbort}: late answer ignored`);
+        t.ok(!p.sav.resultText.includes("Wh"), `${ignoreAbort}: no energy from sim-room-01`);
+    }
+};
+
+SCENARIOS.savings_failed_refresh_and_failed_length = async t => {
+    const win = await openDevice(ROOM_1);
+    const before = panels(win).sav;
+    harness.backend.route(SAVINGS_PATH, () => FX.errors["503"]);
+    await clickRefresh(win);
+    let p = panels(win);
+    t.eq([p.sav.state, p.sav.outdated], ["ready", true], "simulation kept, marked out of date");
+    t.has(p.sav.outdatedText, "Out of date: this simulation was received at", "note");
+    t.eq(p.sav.resultText, before.resultText, "the same result");
+    t.ok(!p.rec.outdated, "recommendations refreshed");
+    t.has(ui(win).message, "savings simulation (database unavailable, HTTP 503)", "status line names it");
+
+    // A new length that fails: an error for that length, never the
+    // 60-minute result under a 15-minute label.
+    await chooseLength(win, "15");
+    p = panels(win).sav;
+    t.eq([p.state, p.duration, p.saving], ["error", "15", null], "error for the new length");
+    t.eq(p.emptyText, "The database is unavailable (HTTP 503). Try again later with Refresh.", "reason");
+    t.eq(p.outdatedText, null, "no out-of-date note for another length");
+
+    harness.backend.route(SAVINGS_PATH, defaultSavings);
+    await chooseLength(win, "60");
+    p = panels(win).sav;
+    t.eq([p.state, p.outdated, p.saving], ["ready", false, "57.0 Wh (0.057 kWh)"], "recovered");
+};
+
+SCENARIOS.savings_leaving_view_stops_simulation = async t => {
+    const win = await openDevice(ROOM_1);
+    harness.backend.holding = true;
+    await chooseLength(win, "15");
+    const pending = savingsCalls().pop();
+    await navigate(win, "#overview");
+    t.ok(pending.aborted, "simulation aborted when leaving");
+    t.eq(ui(win).state, "ready", "status line unchanged");
+    await harness.backend.release();
+    const count = harness.backend.calls.length;
+    await navigate(win, "#energy");
+    const again = harness.backend.calls.slice(count);
+    t.eq(again.map(call => [call.path, call.params.duration_minutes]), [[SAVINGS_PATH, "15"]], "only the simulation runs again");
+    await harness.backend.release();
+    const p = panels(win).sav;
+    t.eq([p.state, p.totals.Length], ["ready", "15 min"], "15-minute result");
+    await navigate(win, "#overview");
+    await navigate(win, "#energy");
+    t.eq(harness.backend.calls.length, count + 1, "nothing more once loaded");
+};
+
+// ----- Both panels -----
+
+SCENARIOS.panels_one_request_set_per_refresh = async t => {
+    let win = await openApp("");
+    let p = panels(win);
+    t.eq(harness.backend.apiCalls().length, 0, "nothing requested on the Overview");
+    t.eq([p.rec.emptyTitle, p.sav.emptyTitle], ["No recommendations loaded", "No simulation loaded"], "placeholders");
+    t.eq([p.rec.state, p.sav.state], ["idle", "idle"], "idle");
+
+    harness.backend = new FakeBackend();
+    win = await openDevice(ROOM_1);
+    t.eq(harness.backend.calls.filter(call => call.path === RECS_PATH).length, 1, "one recommendations request");
+    t.eq(savingsCalls().length, 1, "one simulation request");
+    const before = harness.backend.calls.length;
+    await clickRefresh(win);
+    const calls = harness.backend.calls.slice(before);
+    t.eq(calls.map(call => call.path), ["/api/v1/devices", ...ENERGY_PATHS], "Refresh: one request per endpoint");
+    await wait(1500);
+    t.eq(harness.backend.calls.length, before + calls.length, "no polling");
+    t.eq(localStorage.length, 1, "only the device ID is stored");
+};
+
+SCENARIOS.panels_wording_and_accessibility = async t => {
+    for (const deviceId of [ROOM_1, FAN_REC, LED_REC, UNSURE, ROOM_2, EMPTY]) {
+        harness.backend = new FakeBackend();
+        const win = await openDevice(deviceId);
+        const p = panels(win);
+        const doc = win.document;
+        expectNoClaims(t, p, deviceId);
+        t.has(p.rec.text, "Recommendation only", `${deviceId}: recommendation chip`);
+        t.has(p.sav.text, "Simulated · not measured", `${deviceId}: simulated chip`);
+        t.has(p.sav.text, "not a measurement", `${deviceId}: savings note`);
+        const view = doc.getElementById("analyticsView").textContent.replace(/\s+/g, " ");
+        t.eq((view.match(/No appliance is switched automatically\./g) || []).length, 2,
+            `${deviceId}: both notes say nothing is switched automatically`);
+        t.ok([...p.rec.items, ...p.sav.items].every(item => item.heading === "H4"), `${deviceId}: appliance headings`);
+        t.eq(doc.querySelector('label[for="analyticsSavingsDuration"] .field-label').textContent, "Simulation length",
+            `${deviceId}: labelled control`);
+        t.ok(!p.rec.busy && !p.sav.busy, `${deviceId}: not busy once loaded`);
+        t.eq(doc.querySelectorAll("#analyticsRecommendations button, #analyticsSavings button").length, 0,
+            `${deviceId}: no control that switches anything`);
+    }
+};
+
+function textRects(root) {
+    const rects = [];
+    const walker = root.ownerDocument.createTreeWalker(root, 4 /* text */);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent.trim()) continue;
+        const range = root.ownerDocument.createRange();
+        range.selectNodeContents(node);
+        [...range.getClientRects()].forEach(rect => {
+            if (rect.width > 0 && rect.height > 0) rects.push({ text: node.textContent.trim().slice(0, 30), rect });
+        });
+    }
+    return rects;
+}
+
+SCENARIOS.panels_responsive_no_overflow = async t => {
+    for (const width of [1440, 768, 375]) {
+        for (const deviceId of [ROOM_1, FAN_REC, UNSURE, ROOM_2]) {
+            harness.backend = new FakeBackend();
+            const win = await openDevice(deviceId, { width });
+            const doc = win.document;
+            const label = `${width}px ${deviceId}`;
+            for (const details of doc.querySelectorAll(".sim-assumptions")) details.open = true;
+            t.eq(win.innerWidth, width, `${label}: viewport`);
+            t.ok(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${label}: no sideways scroll`);
+            for (const id of ["analyticsRecommendations", "analyticsSavings"]) {
+                const section = doc.getElementById(id);
+                const box = section.getBoundingClientRect();
+                const outside = [...section.querySelectorAll("*")].filter(element => {
+                    const rect = element.getBoundingClientRect();
+                    return rect.width > 0 && (rect.right > box.right + 0.5 || rect.left < box.left - 0.5);
+                });
+                t.eq(outside.map(element => element.className || element.tagName), [], `${label}: ${id} contents fit`);
+                const rects = textRects(section);
+                let overlaps = 0;
+                rects.forEach((a, i) => rects.slice(i + 1).forEach(b => {
+                    const x = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+                    const y = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+                    if (x > 1 && y > 1) {
+                        overlaps += 1;
+                        if (overlaps <= 3) t.ok(false, `${label}: "${a.text}" overlaps "${b.text}"`);
+                    }
+                }));
+                t.eq(overlaps, 0, `${label}: ${id} text does not overlap`);
+            }
+        }
     }
 };
 

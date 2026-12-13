@@ -53,8 +53,10 @@ dashboard:
   **Energy Analytics** (see [Dashboard views](#dashboard-views)). Energy
   Analytics lists the registered devices and shows the selected device's
   Fan and LED energy for the last 24 hours (figures, a Fan/LED comparison
-  and an hourly chart). Recommendations and savings are not displayed yet.
-- 1866 automated tests (pytest).
+  and an hourly chart), the backend's switch-off recommendations
+  (suggestions only) and a simulated savings scenario (hypothetical, not
+  measured).
+- 1893 automated tests (pytest).
 
 **Not implemented:**
 
@@ -66,8 +68,8 @@ dashboard:
   inputs; the simulator sends synthetic readings.
 - **Dashboard history, alerts and energy.** The dashboard doesn't use the
   sensor history or alert endpoints. Energy Analytics shows the energy
-  figures, the Fan/LED comparison and the hourly energy chart; its
-  recommendations and savings are still placeholders. There is no remote
+  figures, the Fan/LED comparison, the hourly energy chart, the
+  switch-off recommendations and the simulated savings. There is no remote
   (network) access to these endpoints.
 - **Energy optimisation.** There are only rule-based switch-off
   recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
@@ -174,7 +176,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1866 tests; tests/frontend/ holds the browser test page)
+├── tests/             pytest suite (1893 tests; tests/frontend/ holds the browser test page)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -314,10 +316,8 @@ energy over the last 24 hours, data coverage, data source), a Fan and LED
 comparison, an hourly energy chart, switch-off recommendations and
 simulated potential savings.
 
-**What works so far: devices, data loading, the figures, the Fan/LED
-comparison and the hourly chart.** Recommendations and savings still show
-"... will appear when a device is selected and telemetry is available": that
-data is loaded and checked, but not displayed yet.
+Every part of the view works with the backend; nothing in it switches an
+appliance.
 
 - **Devices.** The first time the view is opened, the dashboard requests
   `GET /api/v1/devices` and lists the devices it returns (sorted by ID). If
@@ -331,8 +331,9 @@ data is loaded and checked, but not displayed yet.
 - **Energy data.** For the selected device it requests, at the same time,
   `GET /api/v1/energy/summary`, `GET /api/v1/energy/history` (`bucket=1h`)
   and `GET /api/v1/energy/recommendations`, each for the default last 24
-  hours. A week is not offered: it can exceed the backend's 100,000-reading
-  limit. Each response is checked against the backend's response format
+  hours, and `GET /api/v1/energy/savings-simulation` for the chosen
+  simulation length (`duration_minutes`, 60 by default). A week is not
+  offered: it can exceed the backend's 100,000-reading limit. Each response is checked against the backend's response format
   and kept in memory only; one in an unexpected format is not used.
 - **Status line.** It shows the source (for example "simulated"), whether
   readings are recent, how old the newest stored reading is, and "Last
@@ -351,7 +352,8 @@ data is loaded and checked, but not displayed yet.
 - **Overlapping requests.** Leaving the view cancels its requests. A new
   device choice cancels the previous one's requests, and an answer that
   arrives late for an earlier choice is ignored. Refresh is disabled while
-  a load is running.
+  a load is running. Choosing another simulation length requests only the
+  simulation again; a newer choice cancels a pending one.
 
 **Figures and comparison.** They come only from
 `GET /api/v1/energy/summary`, with the backend's own values; nothing is
@@ -418,6 +420,64 @@ hours), with the backend's own values.
   "Out of date" note with the time it was received. A newly selected
   device never shows the previous device's chart.
 
+**Switch-off recommendations.** They come only from
+`GET /api/v1/energy/recommendations`; the rules are the backend's (see
+[Switch-off recommendations](#switch-off-recommendations)) and are never
+evaluated in the browser. They are suggestions for a person: no appliance
+is switched.
+
+- **Telemetry.** A line at the top gives the response's
+  `telemetry_status` (recent, out of date, no readings, inconsistent, too
+  many readings), when the rules were evaluated, and the age and predicted
+  occupancy of the newest reading.
+- **Fan and LED.** Each appliance is shown once. A recommendation shows the
+  rule (`R1_FAN_UNOCCUPIED` or `R2_LED_UNOCCUPIED`), the current power, how
+  long the room has been predicted unoccupied, the lowest unoccupied
+  probability with the rule's required value, the evidence coverage, the
+  number of supporting readings, the estimated potential saving rate
+  (Wh per hour, an estimate from the current power), the backend's
+  explanation and its limitations. An appliance without a recommendation
+  shows every reason the backend gives (message and code) and its evidence,
+  or says that no evidence was evaluated (for example with stale
+  telemetry). Missing values are never shown as zero.
+- **Errors.** A response in an unexpected format (for example an appliance
+  missing or listed twice, or a recommendation on stale telemetry) is not
+  shown; the panel says why, and the other sections are unaffected. If a
+  refresh fails, the earlier recommendations stay, dimmed, under an "Out of
+  date" note.
+
+**Simulated savings.** They come only from
+`GET /api/v1/energy/savings-simulation` (see
+[Simulated savings](#simulated-savings-hypothetical)). The dashboard sends
+only the device and the length, chosen from 15 minutes to 24 hours (60
+minutes, the API's default, at first). The backend decides whether a
+simulation is possible; recommendations, power values, states and the
+calculation never come from the browser. The length is not stored.
+
+- **Result.** The response's `status`, then, when an appliance is switched
+  off in the scenario, the potential saving in Wh and kWh, the baseline
+  (left ON), the scenario's energy, the percentage reduction and the
+  length; per appliance, the assumed power and the same values, or why it
+  was not switched off (already OFF, no valid recommendation with the
+  reasons, or no current reading).
+- **No saving to show.** Without a valid recommendation the backend keeps
+  every appliance ON (`baseline_only_no_valid_recommendation`) and its total
+  saving is 0 Wh: the panel says so and shows the baseline, not a saving.
+  When nothing can be simulated (`not_simulated`) the response has no start
+  or end time; the panel says that no scenario was run and gives the
+  reasons.
+- **Labels.** `savings_type: simulated_potential`, `automatic_control:
+  false` and `stored: false` are shown with every result, with their
+  meaning, and the response's assumptions are listed under the result. The
+  simulation evaluates the recommendations again, so it can differ from
+  the recommendations panel if new readings arrived in between; the panel
+  gives that time.
+- **Errors.** As for the recommendations; a stored power the simulation
+  refuses (over 5,000 W) is shown with the backend's own message (HTTP
+  422). A result is shown only for the selected device and length: while
+  another length loads, or after it fails, the earlier result is not shown
+  under the new length.
+
 The status line at the top of the page ("API online") is still the
 existing health check, run once when the page loads.
 
@@ -434,11 +494,14 @@ functions are unchanged.
 headless Chrome or Edge (from `tests/frontend/`). Only `fetch` is
 replaced; it answers with real backend responses produced by TestClient
 from a temporary database. It covers device loading, saved selections,
-every error case above, Refresh, cancellation and late answers, and checks
-that the Overview demonstrations send the same requests as before. These
+every error case above, Refresh, cancellation and late answers, the
+recommendations and the simulation (including malformed responses and the
+simulation length), and checks that the Overview demonstrations send the
+same requests as before. These
 tests are skipped if neither browser is installed; set
 `SMART_HOME_TEST_BROWSER` to a browser executable to choose one. The layout
-at 1440, 768 and 375 pixels wide was checked by hand in a browser.
+at 1440, 768 and 375 pixels wide is checked by these tests (no sideways
+scrolling, no overlapping text) and was checked by hand in a browser.
 
 ## Configuration
 
@@ -1796,7 +1859,8 @@ Example (shortened) when the Fan qualifies but the LED does not:
 - The LED self-influence is reduced, not solved (see above).
 - The thresholds are provisional and have not been validated with real
   occupants or hardware.
-- The dashboard does not show recommendations yet.
+- The dashboard shows the recommendations as suggestions only; it has no
+  control that switches an appliance.
 
 ## Simulated savings (hypothetical)
 
@@ -1934,7 +1998,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1866 tests in about 4 minutes. The tests load
+The suite currently passes: 1893 tests in about 6 minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

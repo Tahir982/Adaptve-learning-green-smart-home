@@ -781,9 +781,10 @@ async function runAllDemos() {
 // never on the Overview, and there is no polling. Every response is
 // checked against the backend's response models and kept in memory only.
 // The summary fills the figures and the Fan/LED comparison (Task 15F-E),
-// the history the hourly chart (Task 15F-F); recommendations and savings
-// are not displayed yet. Nothing here
-// switches an appliance.
+// the history the hourly chart (Task 15F-F), the recommendations and the
+// savings simulation their two panels (Task 15F-G). The backend decides
+// what is recommended and what can be simulated; nothing here switches an
+// appliance.
 
 const ENERGY_DEVICE_STORAGE_KEY = "greenSmartHome.energyAnalytics.deviceId";
 // Same rule as the backend (backend/api/telemetry_schemas.py).
@@ -802,18 +803,32 @@ const TELEMETRY_STATUSES = ["fresh", "stale", "no_readings", "inconsistent", "to
 const ENERGY_ENDPOINT_LABELS = {
     summary: "energy summary",
     history: "energy history",
-    recommendations: "recommendations"
+    recommendations: "recommendations",
+    savings: "savings simulation"
 };
+// Savings simulation length: the API takes whole minutes from 1 to 1440
+// and defaults to 60. Only these lengths are offered.
+const SAVINGS_DEFAULT_MINUTES = 60;
+const SAVINGS_DURATIONS = [15, 30, 60, 120, 240, 480, 720, 1440];
+const SAVINGS_STATUSES = ["simulated", "baseline_only_no_valid_recommendation",
+    "not_applicable_appliance_off", "not_simulated"];
+const RULE_IDS = { Fan: "R1_FAN_UNOCCUPIED", LED: "R2_LED_UNOCCUPIED" };
 
 const energyAnalytics = {
     devices: null,         // validated list from the last successful discovery
     selectedDeviceId: null,
     loadedDeviceId: null,  // device whose energy data last loaded completely
-    data: null,            // { summary, history, recommendations }, in memory only
+    data: null,            // { summary, history, recommendations, savings }, in memory only
     lastSuccessAt: null,   // when this page received that data (browser clock)
     summary: null,         // { deviceId, body, receivedAt, outdated } shown in the figures
     history: null,         // { deviceId, body, receivedAt, outdated, activeIndex, unit } in the chart
     historyError: null,    // { deviceId, message } when the history could not be loaded
+    recommendations: null, // { deviceId, body, receivedAt, outdated } in the recommendations panel
+    recommendationsError: null, // { deviceId, message }
+    savingsMinutes: SAVINGS_DEFAULT_MINUTES, // chosen simulation length (memory only)
+    savings: null,         // { deviceId, minutes, body, receivedAt, outdated } in the savings panel
+    savingsError: null,    // { deviceId, minutes, message }
+    savingsRequest: null,  // a simulation-only request (new length), if any
     needsRefresh: false,   // the last load failed: wait for Refresh
     request: null          // the load in progress, if any
 };
@@ -1036,18 +1051,190 @@ function validateEnergyHistory(body, deviceId) {
 }
 
 // GET /api/v1/energy/recommendations -> RecommendationResponse
+function isProbability(value) {
+    return isFiniteNumber(value) && value >= 0 && value <= 1;
+}
+
+function isTimestamp(value) {
+    return isText(value) && !Number.isNaN(Date.parse(value));
+}
+
+function isTextList(value) {
+    return Array.isArray(value) && value.every(isText);
+}
+
+// The backend lists the Fan and the LED exactly once across these lists.
+function coversBothAppliances(...lists) {
+    const names = lists.flat().map(item => item.appliance_name).sort();
+    return names.length === 2 && names[0] === "Fan" && names[1] === "LED";
+}
+
+function isRuleFor(item) {
+    return isPlainObject(item)
+        && Object.prototype.hasOwnProperty.call(RULE_IDS, item.appliance_name)
+        && item.rule_id === RULE_IDS[item.appliance_name];
+}
+
+function isEvidence(evidence) {
+    return isPlainObject(evidence)
+        && isNonNegative(evidence.window_seconds)
+        && isNonNegative(evidence.unoccupied_duration_seconds)
+        && isCount(evidence.supporting_readings)
+        && isPercent(evidence.occupancy_coverage_percent)
+        && isOptional(evidence.lowest_unoccupied_probability, isProbability)
+        && isProbability(evidence.required_unoccupied_probability)
+        && isTimestamp(evidence.latest_supporting_reading_at)
+        && isSourceList(evidence.sources)
+        && isSourceLabel(evidence.source_label);
+}
+
+function isRecommendation(item) {
+    return isRuleFor(item)
+        && isEvidence(item)
+        && item.recommendation === "switch_off"
+        && item.current_state === "ON"
+        && isNonNegative(item.current_power_w)
+        && item.current_occupancy_status === "Unoccupied"
+        && isProbability(item.current_unoccupied_probability)
+        && isText(item.reason)
+        && isNonNegative(item.potential_saving_wh_per_hour)
+        && item.saving_type === "estimated_potential"
+        && isTextList(item.limitations);
+}
+
+function isSuppression(item) {
+    return isRuleFor(item)
+        && Array.isArray(item.reasons) && item.reasons.length > 0
+        && item.reasons.every(reason => isPlainObject(reason) && isText(reason.code) && isText(reason.message))
+        && isOptional(item.evidence, isEvidence);
+}
+
+function isLatestReading(reading) {
+    return isPlainObject(reading)
+        && isTimestamp(reading.received_at)
+        && isFiniteNumber(reading.age_seconds)
+        && isOptional(reading.sequence, Number.isInteger)
+        && isSourceList([reading.source])
+        && [null, "Occupied", "Unoccupied"].includes(reading.occupancy_status)
+        && isOptional(reading.occupied_probability, isProbability);
+}
+
+// backend/api/recommendation_schemas.py. Only the shape and consistency
+// are checked; the rules themselves are never evaluated here.
 function validateRecommendations(body, deviceId) {
     return isPlainObject(body)
         && body.success === true
         && body.device_id === deviceId
         && body.automatic_control === false
-        && isText(body.evaluated_at)
+        && isTimestamp(body.evaluated_at)
         && TELEMETRY_STATUSES.includes(body.telemetry_status)
-        && isOptional(body.latest_reading, reading => isPlainObject(reading)
-            && isText(reading.received_at)
-            && isFiniteNumber(reading.age_seconds))
-        && Array.isArray(body.recommendations)
-        && Array.isArray(body.suppressed);
+        && isOptional(body.latest_reading, isLatestReading)
+        && (body.telemetry_status === "no_readings") === (body.latest_reading === null)
+        && isSourceLabel(body.source_label)
+        && Array.isArray(body.recommendations) && body.recommendations.every(isRecommendation)
+        && Array.isArray(body.suppressed) && body.suppressed.every(isSuppression)
+        && coversBothAppliances(body.recommendations, body.suppressed)
+        // Only recent telemetry can support a recommendation.
+        && (body.telemetry_status === "fresh" || body.recommendations.length === 0);
+}
+
+function isEnergyAmount(value) {
+    return isPlainObject(value) && isNonNegative(value.energy_wh) && isNonNegative(value.energy_kwh);
+}
+
+function isUnavailableReason(value) {
+    return isText(value) || (isTextList(value) && value.length > 0);
+}
+
+// Which values an appliance result has follows from its status
+// (simulate_appliance in backend/services/savings_simulation.py).
+function isSavingsAppliance(item, minutes) {
+    if (!(isPlainObject(item)
+        && Object.prototype.hasOwnProperty.call(RULE_IDS, item.appliance_name)
+        && item.simulation_type === "hypothetical"
+        && item.source_label === "simulated"
+        && isSourceLabel(item.recommendation_source_label)
+        && isNonNegative(item.assumed_power_w)
+        && item.standby_power_w === 0
+        && item.duration_minutes === minutes
+        && item.duration_seconds === minutes * 60
+        && isTimestamp(item.start) && isTimestamp(item.end)
+        && isOptional(item.baseline, isEnergyAmount)
+        && isOptional(item.optimized, isEnergyAmount)
+        && isOptional(item.potential_savings, isEnergyAmount)
+        && isOptional(item.percentage_reduction, isPercent))) {
+        return false;
+    }
+    const nothingSimulated = item.optimized === null && item.potential_savings === null
+        && item.percentage_reduction === null && item.rule_id === null
+        && isUnavailableReason(item.unavailable_reason);
+    switch (item.status) {
+        case "simulated":
+            return item.rule_id === RULE_IDS[item.appliance_name] && item.current_state === "ON"
+                && item.baseline !== null && item.optimized !== null && item.potential_savings !== null
+                && item.unavailable_reason === null;
+        case "baseline_only_no_valid_recommendation":
+            return nothingSimulated && item.current_state === "ON" && item.baseline !== null;
+        case "not_applicable_appliance_off":
+            return nothingSimulated && item.current_state === "OFF" && item.baseline === null;
+        default:
+            return false;
+    }
+}
+
+function isNotSimulated(item) {
+    return isPlainObject(item)
+        && Object.prototype.hasOwnProperty.call(RULE_IDS, item.appliance_name)
+        && isText(item.reason)
+        && isTextList(item.recommendation_reasons);
+}
+
+function overallSavingsStatus(appliances) {
+    const statuses = appliances.map(item => item.status);
+    if (statuses.length === 0) return "not_simulated";
+    return ["simulated", "baseline_only_no_valid_recommendation"].find(status => statuses.includes(status))
+        || "not_applicable_appliance_off";
+}
+
+function isSavingsTotals(totals, appliances) {
+    const switched = appliances.filter(item => item.status === "simulated").map(item => item.appliance_name);
+    return isPlainObject(totals)
+        && isEnergyAmount(totals.baseline)
+        && isEnergyAmount(totals.optimized)
+        && isEnergyAmount(totals.potential_savings)
+        && isOptional(totals.percentage_reduction, isPercent)
+        && isTextList(totals.appliances_switched_off_hypothetically)
+        && totals.appliances_switched_off_hypothetically.join() === switched.join();
+}
+
+// backend/api/savings_schemas.py, for the requested device and length.
+function validateSavingsSimulation(body, deviceId, minutes) {
+    if (!(isPlainObject(body)
+        && body.success === true
+        && body.device_id === deviceId
+        && isTimestamp(body.recommendations_evaluated_at)
+        && body.simulation_type === "hypothetical"
+        && body.source_label === "simulated"
+        && body.savings_type === "simulated_potential"
+        && body.automatic_control === false
+        && body.stored === false
+        && body.duration_minutes === minutes
+        && isTextList(body.assumptions) && body.assumptions.length > 0
+        && Array.isArray(body.appliances) && body.appliances.every(item => isSavingsAppliance(item, minutes))
+        && Array.isArray(body.not_simulated) && body.not_simulated.every(isNotSimulated)
+        && coversBothAppliances(body.appliances, body.not_simulated)
+        && SAVINGS_STATUSES.includes(body.status)
+        && body.status === overallSavingsStatus(body.appliances))) {
+        return false;
+    }
+    // Nothing simulated: no scenario, so no start, end or totals. Null
+    // times never stand for a completed simulation.
+    if (body.appliances.length === 0) {
+        return body.start === null && body.end === null && body.totals === null;
+    }
+    const withBaseline = body.appliances.some(item => item.baseline !== null);
+    return isTimestamp(body.start) && isTimestamp(body.end)
+        && (withBaseline ? isSavingsTotals(body.totals, body.appliances) : body.totals === null);
 }
 
 // ---------- Requests ----------
@@ -1063,6 +1250,11 @@ function energyErrorFromResponse(status, body) {
     if (status === 422) {
         const items = Array.isArray(detail) ? detail : [];
         const tooMany = items.find(item => isPlainObject(item) && item.type === "too_many_readings");
+        const notPossible = items.find(item => isPlainObject(item) && item.type === "simulation_not_possible");
+        if (notPossible) {
+            return new EnergyRequestError("simulation_not_possible", status,
+                isText(notPossible.msg) ? notPossible.msg : null);
+        }
         return tooMany
             ? new EnergyRequestError("too_many_readings", status, isText(tooMany.msg) ? tooMany.msg : null)
             : new EnergyRequestError("invalid_request", status);
@@ -1099,11 +1291,19 @@ async function fetchEnergyApi(path, params, signal) {
     return body;
 }
 
-async function loadDeviceEnergy(deviceId, signal) {
+// Only the device and the length are sent: recommendations, power
+// values, states and the calculation all come from the backend.
+function savingsRequest(deviceId, minutes) {
+    return ["/api/v1/energy/savings-simulation", { device_id: deviceId, duration_minutes: minutes },
+        body => validateSavingsSimulation(body, deviceId, minutes)];
+}
+
+async function loadDeviceEnergy(deviceId, signal, savingsMinutes) {
     const requests = {
         summary: ["/api/v1/energy/summary", { device_id: deviceId }, validateEnergySummary],
         history: ["/api/v1/energy/history", { device_id: deviceId, bucket: ENERGY_HISTORY_BUCKET }, validateEnergyHistory],
-        recommendations: ["/api/v1/energy/recommendations", { device_id: deviceId }, validateRecommendations]
+        recommendations: ["/api/v1/energy/recommendations", { device_id: deviceId }, validateRecommendations],
+        savings: savingsRequest(deviceId, savingsMinutes)
     };
     const names = Object.keys(requests);
     const settled = await Promise.allSettled(names.map(async name => {
@@ -1170,6 +1370,8 @@ function describeEnergyError(error, deviceId) {
         case "too_many_readings":
             return "The last 24 hours contain too many readings to process in one request (HTTP 422)."
                 + (error.detail ? ` ${error.detail}` : "");
+        case "simulation_not_possible":
+            return `${error.detail || "The stored readings cannot be simulated."} (HTTP 422)`;
         case "invalid_request":
             return "The backend rejected the request as invalid (HTTP 422).";
         case "unavailable":
@@ -1189,6 +1391,7 @@ function shortEnergyError(error) {
         case "access_denied": return "access denied, HTTP 403";
         case "not_found": return "device not found, HTTP 404";
         case "too_many_readings": return "too many readings, HTTP 422";
+        case "simulation_not_possible": return "simulation not possible, HTTP 422";
         case "invalid_request": return "invalid request, HTTP 422";
         case "unavailable": return "database unavailable, HTTP 503";
         case "malformed": return "unexpected format";
@@ -1317,6 +1520,9 @@ function updateEnergyControls() {
     setButtonBusy(document.getElementById("analyticsRefresh"), Boolean(request), "Loading...");
     document.getElementById("analyticsDevice").disabled =
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
+    // A full load already runs the simulation at the chosen length.
+    document.getElementById("analyticsSavingsDuration").disabled =
+        Boolean(request) || !energyAnalytics.selectedDeviceId;
 }
 
 // ---------- Figures and Fan/LED comparison (summary only) ----------
@@ -2064,11 +2270,422 @@ function renderEnergyHistory() {
 function renderEnergyData() {
     renderEnergySummary();
     renderEnergyHistory();
+    renderRecommendations();
+    renderSavings();
 }
 
 function rememberTrendPlaceholder() {
     TREND_PLACEHOLDER.title = document.getElementById("analyticsTrendEmptyTitle").textContent;
     TREND_PLACEHOLDER.text = document.getElementById("analyticsTrendEmptyText").textContent;
+}
+
+// ---------- Recommendations and simulated savings ----------
+//
+// Both panels show the backend's answers as they are; nothing here decides
+// whether something is recommended or can be simulated.
+// * Recommendations (backend/services/recommendation_rules.py): the Fan and
+//   the LED are each either recommended for switching off or suppressed,
+//   with the backend's reasons and evidence. Suggestions only: nothing is
+//   switched.
+// * Savings simulation (backend/services/savings_simulation.py): a
+//   hypothetical scenario of the chosen length, never a measurement. Its
+//   savings_type, automatic_control and stored values are shown with it.
+//   When nothing is switched off in the scenario, the panel says why and
+//   shows no saving (never a 0 that could read as a result).
+
+const PANEL_PLACEHOLDERS = {};
+const TELEMETRY_TEXT = {
+    fresh: ["Telemetry is recent", "The rules were evaluated on recent readings."],
+    stale: ["Telemetry is out of date",
+        "The newest reading is too old to act on, so nothing is recommended until new readings arrive."],
+    no_readings: ["No telemetry", "No readings are stored for this device, so nothing can be recommended."],
+    inconsistent: ["Telemetry cannot be trusted",
+        "The stored readings are inconsistent (their order or times do not agree), so nothing is recommended."],
+    too_many_readings: ["Too many readings",
+        "The last few minutes contain too many readings to evaluate safely, so nothing is recommended."]
+};
+const SAVINGS_STATUS_TEXT = {
+    simulated: "Simulated potential saving",
+    baseline_only_no_valid_recommendation: "No switch-off simulated",
+    not_applicable_appliance_off: "Nothing to switch off",
+    not_simulated: "Not simulated"
+};
+const SAVINGS_BADGES = {
+    simulated: ["simulated", "Switched off in the scenario"],
+    baseline_only_no_valid_recommendation: ["kept", "Left ON: no valid recommendation"],
+    not_applicable_appliance_off: ["off", "Already OFF"]
+};
+
+function makeElement(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+}
+
+function factList(rows, className = "") {
+    const list = makeElement("dl", `facts facts--row panel-facts ${className}`.trim());
+    rows.forEach(([label, value]) => list.appendChild(comparisonFact(label, value)));
+    return list;
+}
+
+function panelMessage(icon, title, text) {
+    const box = makeElement("div", "empty-state");
+    box.append(iconNode(icon), makeElement("p", "empty-title", title), makeElement("p", "empty-text", text));
+    return box;
+}
+
+function formatProbability(value) {
+    return formatNumber(value, 2);
+}
+
+function formatEnergyAmount(amount) {
+    return `${formatSmall(amount.energy_wh, 1)} Wh (${formatSmall(amount.energy_kwh, 3)} kWh)`;
+}
+
+function describeMinutes(minutes) {
+    return formatDuration(minutes * 60);
+}
+
+function describeDurationChoice(minutes) {
+    const label = minutes < 60
+        ? `${minutes} minutes`
+        : `${minutes / 60} hour${minutes === 60 ? "" : "s"}`;
+    return minutes === SAVINGS_DEFAULT_MINUTES ? `${label} (default)` : label;
+}
+
+function isSavingsDuration(value) {
+    return Number.isInteger(value) && SAVINGS_DURATIONS.includes(value);
+}
+
+// Evidence time to the second: rounding 596 s down to "9 min" would
+// understate it.
+function formatEvidenceTime(seconds) {
+    const total = Math.round(seconds);
+    const minutes = Math.floor(total / 60);
+    const rest = total % 60;
+    if (minutes === 0) return `${rest} s`;
+    return rest ? `${minutes} min ${rest} s` : `${minutes} min`;
+}
+
+function describeConfidence(evidence) {
+    const required = formatProbability(evidence.required_unoccupied_probability);
+    return evidence.lowest_unoccupied_probability === null
+        ? `No prediction (needs ${required})`
+        : `${formatProbability(evidence.lowest_unoccupied_probability)} lowest (needs ${required})`;
+}
+
+function panelItem(listClass, name, kind, badge, ruleId) {
+    const item = makeElement("li", `${listClass}-item ${listClass}-item--${kind}`);
+    const head = makeElement("div", "panel-item-head");
+    head.append(makeElement("h4", "panel-item-name", name), makeElement("span", `panel-badge panel-badge--${kind}`, badge));
+    if (ruleId) head.appendChild(makeElement("code", "panel-rule", ruleId));
+    item.appendChild(head);
+    return item;
+}
+
+// A list of reasons: the backend's message, then its code.
+function reasonList(reasons) {
+    const list = makeElement("ul", "panel-reasons");
+    reasons.forEach(({ code, message }) => {
+        const item = makeElement("li", null, message || "");
+        if (message) item.append(" ");
+        item.appendChild(makeElement("code", null, code));
+        list.appendChild(item);
+    });
+    return list;
+}
+
+function buildTelemetryStatus(body) {
+    const [title, text] = TELEMETRY_TEXT[body.telemetry_status];
+    const box = makeElement("div", "panel-status");
+    box.dataset.status = body.telemetry_status;
+    const details = [`Evaluated at ${formatClock(new Date(body.evaluated_at))}.`];
+    const latest = body.latest_reading;
+    if (latest) {
+        let reading = `Newest reading ${formatAge(latest.age_seconds)} old`;
+        if (latest.occupancy_status) {
+            reading += `, predicted ${latest.occupancy_status}`;
+            if (latest.occupied_probability !== null) {
+                reading += ` (P(occupied) ${formatProbability(latest.occupied_probability)})`;
+            }
+        }
+        details.push(`${reading}.`);
+    }
+    box.append(makeElement("p", "panel-status-title", title),
+        makeElement("p", "panel-status-text", `${text} ${details.join(" ")}`));
+    return box;
+}
+
+function buildRecommendationItem(item) {
+    const entry = panelItem("advice", item.appliance_name, "suggested", "Switch-off suggested", item.rule_id);
+    entry.append(
+        makeElement("p", "panel-text", item.reason),
+        factList([
+            ["Current power", formatPower(item.current_power_w)],
+            ["Unoccupied for", `${formatEvidenceTime(item.unoccupied_duration_seconds)} of the last ${formatEvidenceTime(item.window_seconds)}`],
+            ["Occupancy confidence", describeConfidence(item)],
+            ["Evidence coverage", formatPercent(item.occupancy_coverage_percent)],
+            ["Supporting readings", formatNumber(item.supporting_readings, 0)],
+            ["Estimated potential saving", `${formatSmall(item.potential_saving_wh_per_hour, 1)} Wh per hour`]
+        ]),
+        makeElement("p", "panel-note",
+            "The saving rate is an estimate from the current power, not a measurement. Switching off is left to a person.")
+    );
+    if (item.limitations.length > 0) {
+        const limits = makeElement("ul", "panel-limits");
+        item.limitations.forEach(text => limits.appendChild(makeElement("li", null, text)));
+        entry.append(makeElement("p", "panel-label", "Limitations"), limits);
+    }
+    return entry;
+}
+
+function buildSuppressionItem(item) {
+    const entry = panelItem("advice", item.appliance_name, "suppressed", "No recommendation", item.rule_id);
+    const count = item.reasons.length;
+    entry.append(makeElement("p", "panel-label", count === 1 ? "Reason" : `Reasons (${count})`),
+        reasonList(item.reasons));
+    const evidence = item.evidence;
+    if (evidence) {
+        entry.appendChild(factList([
+            ["Predictions cover", `${formatEvidenceTime(evidence.unoccupied_duration_seconds)} of the last ${formatEvidenceTime(evidence.window_seconds)}`],
+            ["Occupancy confidence", describeConfidence(evidence)],
+            ["Evidence coverage", formatPercent(evidence.occupancy_coverage_percent)],
+            ["Supporting readings", formatNumber(evidence.supporting_readings, 0)]
+        ]));
+    } else {
+        entry.appendChild(makeElement("p", "panel-note", "No occupancy evidence was evaluated."));
+    }
+    return entry;
+}
+
+function buildRecommendations(body) {
+    const list = makeElement("ul", "advice-list");
+    ENERGY_APPLIANCES.forEach(name => {
+        const recommended = body.recommendations.find(item => item.appliance_name === name);
+        list.appendChild(recommended
+            ? buildRecommendationItem(recommended)
+            : buildSuppressionItem(body.suppressed.find(item => item.appliance_name === name)));
+    });
+    return [buildTelemetryStatus(body), list];
+}
+
+// Messages for suppression codes, from the recommendations shown above
+// (the same backend texts); a code without one is shown on its own.
+function reasonsForCodes(codes) {
+    const shown = energyAnalytics.recommendations;
+    const messages = new Map();
+    if (shown && shown.deviceId === energyAnalytics.selectedDeviceId) {
+        shown.body.suppressed.forEach(item => item.reasons.forEach(reason => messages.set(reason.code, reason.message)));
+    }
+    return codes.map(code => ({ code, message: messages.get(code) || null }));
+}
+
+function buildUnavailable(reason) {
+    if (isText(reason)) return [makeElement("p", "panel-text", reason)];
+    return [makeElement("p", "panel-label", "Why there is no valid recommendation"), reasonList(reasonsForCodes(reason))];
+}
+
+function buildSavingsStatus(body) {
+    const box = makeElement("div", "panel-status");
+    box.dataset.status = body.status;
+    let text;
+    switch (body.status) {
+        case "simulated":
+            text = `Hypothetical scenario: ${body.totals.appliances_switched_off_hypothetically.join(" and ")} switched off at the start of ${describeMinutes(body.duration_minutes)}. Nothing was switched and nothing was measured.`;
+            break;
+        case "baseline_only_no_valid_recommendation":
+            text = "No appliance has a valid switch-off recommendation, so the scenario leaves every appliance ON. There is no potential saving to show.";
+            break;
+        case "not_applicable_appliance_off":
+            text = "The appliances are already OFF, so there is nothing to switch off and no saving to show.";
+            break;
+        default:
+            text = "No appliance could be simulated, so there is no scenario and no saving to show. The reasons are below.";
+    }
+    const title = makeElement("p", "panel-status-title", SAVINGS_STATUS_TEXT[body.status]);
+    title.append(" ", makeElement("code", "panel-rule", body.status));
+    box.append(title, makeElement("p", "panel-status-text", text));
+    return box;
+}
+
+function buildSavingsTotals(body) {
+    const totals = body.totals;
+    const box = makeElement("div", "sim-totals");
+    const saving = makeElement("p", "sim-saving");
+    saving.append(makeElement("span", "sim-saving-label", "Potential saving (simulated)"),
+        makeElement("strong", "sim-saving-value", formatEnergyAmount(totals.potential_savings)));
+    box.append(saving, factList([
+        ["Baseline, left ON", formatEnergyAmount(totals.baseline)],
+        ["Scenario with switch-off", formatEnergyAmount(totals.optimized)],
+        ["Reduction", totals.percentage_reduction === null ? "n/a (no baseline energy)" : formatPercent(totals.percentage_reduction)],
+        ["Length", describeMinutes(body.duration_minutes)]
+    ]));
+    const kept = body.appliances.filter(item => item.status === "baseline_only_no_valid_recommendation")
+        .map(item => item.appliance_name);
+    if (kept.length > 0) {
+        box.appendChild(makeElement("p", "panel-note",
+            `The totals include the ${kept.join(" and ")}, left ON in both scenarios (no valid recommendation).`));
+    }
+    return box;
+}
+
+function buildSavingsAppliance(item) {
+    const [kind, badge] = SAVINGS_BADGES[item.status];
+    const entry = panelItem("sim", item.appliance_name, kind, badge, item.rule_id);
+    if (item.status === "simulated") {
+        entry.appendChild(factList([
+            ["Assumed power", formatPower(item.assumed_power_w)],
+            ["Baseline, left ON", formatEnergyAmount(item.baseline)],
+            ["Scenario with switch-off", formatEnergyAmount(item.optimized)],
+            ["Potential saving", formatEnergyAmount(item.potential_savings)],
+            ["Reduction", item.percentage_reduction === null ? "n/a" : formatPercent(item.percentage_reduction)]
+        ]));
+        return entry;
+    }
+    if (item.status === "baseline_only_no_valid_recommendation") {
+        entry.appendChild(factList([
+            ["Assumed power", formatPower(item.assumed_power_w)],
+            ["Baseline, left ON", formatEnergyAmount(item.baseline)]
+        ]));
+    }
+    entry.append(...buildUnavailable(item.unavailable_reason));
+    return entry;
+}
+
+function buildNotSimulated(item) {
+    const entry = panelItem("sim", item.appliance_name, "none", "Not simulated", null);
+    entry.appendChild(makeElement("p", "panel-text", item.reason));
+    if (item.recommendation_reasons.length > 0) {
+        entry.append(makeElement("p", "panel-label", "Recommendation reasons"),
+            reasonList(reasonsForCodes(item.recommendation_reasons)));
+    }
+    return entry;
+}
+
+// The response's own labels, shown as they are and in words.
+function buildSavingsFlags(body) {
+    const list = makeElement("dl", "sim-flags");
+    [
+        ["Savings type", "Simulated potential, not measured", `savings_type: ${body.savings_type}`],
+        ["Automatic control", "None: no appliance is switched", `automatic_control: ${body.automatic_control}`],
+        ["Stored", "No: not saved or added to energy history", `stored: ${body.stored}`]
+    ].forEach(([label, words, raw]) => {
+        const row = makeElement("div");
+        const value = makeElement("dd", null, words);
+        value.append(" ", makeElement("code", null, raw));
+        row.append(makeElement("dt", null, label), value);
+        list.appendChild(row);
+    });
+    return list;
+}
+
+function buildSavingsMeta(body) {
+    const parts = [];
+    if (body.status === "simulated") {
+        parts.push(`Scenario: ${formatStoredTime(body.start)} to ${formatStoredTime(body.end)} (${describeMinutes(body.duration_minutes)}), from the newest reading that supports the recommendation.`);
+    } else if (body.start === null) {
+        parts.push("No scenario was run, so it has no start or end time.");
+    } else {
+        parts.push(`Scenario length: ${describeMinutes(body.duration_minutes)}.`);
+    }
+    parts.push(`The simulation evaluated the recommendations again at ${formatClock(new Date(body.recommendations_evaluated_at))}, so it can differ from the panel beside it if new readings arrived in between.`);
+    return makeElement("p", "panel-note", parts.join(" "));
+}
+
+function buildAssumptions(body) {
+    const details = makeElement("details", "sim-assumptions");
+    const list = makeElement("ul", "panel-limits");
+    body.assumptions.forEach(text => list.appendChild(makeElement("li", null, text)));
+    details.append(makeElement("summary", null, `Simulation assumptions (${body.assumptions.length})`), list);
+    return details;
+}
+
+function buildSavings(body) {
+    const parts = [buildSavingsStatus(body)];
+    if (body.status === "simulated") parts.push(buildSavingsTotals(body));
+    const list = makeElement("ul", "sim-list");
+    ENERGY_APPLIANCES.forEach(name => {
+        const item = body.appliances.find(entry => entry.appliance_name === name);
+        list.appendChild(item
+            ? buildSavingsAppliance(item)
+            : buildNotSimulated(body.not_simulated.find(entry => entry.appliance_name === name)));
+    });
+    parts.push(list, buildSavingsFlags(body), buildSavingsMeta(body), buildAssumptions(body));
+    return parts;
+}
+
+function showPanel(ids, state, content, outdatedText) {
+    const [sectionId, listId, outdatedId] = ids;
+    const section = document.getElementById(sectionId);
+    const outdated = document.getElementById(outdatedId);
+    section.dataset.state = state;
+    if (state === "loading") section.setAttribute("aria-busy", "true");
+    else section.removeAttribute("aria-busy");
+    document.getElementById(listId).replaceChildren(...(content || PANEL_PLACEHOLDERS[listId]));
+    outdated.hidden = !outdatedText;
+    outdated.textContent = outdatedText || "";
+    if (outdatedText) section.dataset.outdated = "true";
+    else delete section.dataset.outdated;
+}
+
+function renderRecommendations() {
+    const ids = ["analyticsRecommendations", "analyticsRecommendationList", "analyticsRecommendationsOutdated"];
+    const selected = energyAnalytics.selectedDeviceId;
+    const shown = energyAnalytics.recommendations;
+    const error = energyAnalytics.recommendationsError;
+    if (shown && shown.deviceId === selected) {
+        showPanel(ids, "ready", buildRecommendations(shown.body), shown.outdated
+            ? `Out of date: these recommendations were received at ${formatClock(shown.receivedAt)} and could not be refreshed. They may no longer apply.`
+            : null);
+    } else if (energyAnalytics.request) {
+        showPanel(ids, "loading", [panelMessage("i-person", "Loading recommendations...",
+            "The backend is evaluating its switch-off rules for the selected device.")]);
+    } else if (error && error.deviceId === selected) {
+        showPanel(ids, "error", [panelMessage("i-error", "Recommendations could not be loaded", error.message)]);
+    } else {
+        showPanel(ids, "idle", null);
+    }
+}
+
+// Only a result for the selected device and the chosen length is shown.
+function renderSavings() {
+    const ids = ["analyticsSavings", "analyticsSavingsResult", "analyticsSavingsOutdated"];
+    const selected = energyAnalytics.selectedDeviceId;
+    const minutes = energyAnalytics.savingsMinutes;
+    const select = document.getElementById("analyticsSavingsDuration");
+    if (select.value !== String(minutes)) select.value = String(minutes);
+    const shown = energyAnalytics.savings;
+    const error = energyAnalytics.savingsError;
+    if (shown && shown.deviceId === selected && shown.minutes === minutes) {
+        showPanel(ids, "ready", buildSavings(shown.body), shown.outdated
+            ? `Out of date: this simulation was received at ${formatClock(shown.receivedAt)} and could not be refreshed.`
+            : null);
+    } else if (energyAnalytics.request || energyAnalytics.savingsRequest) {
+        showPanel(ids, "loading", [panelMessage("i-leaf", "Running the simulation...",
+            `The backend is simulating ${describeMinutes(minutes)} for the selected device.`)]);
+    } else if (error && error.deviceId === selected && error.minutes === minutes) {
+        showPanel(ids, "error", [panelMessage("i-error", "The simulation could not be loaded", error.message)]);
+    } else {
+        showPanel(ids, "idle", null);
+    }
+}
+
+function rememberPanelPlaceholders() {
+    ["analyticsRecommendationList", "analyticsSavingsResult"].forEach(id => {
+        PANEL_PLACEHOLDERS[id] = [...document.getElementById(id).childNodes];
+    });
+}
+
+function renderDurationOptions() {
+    const select = document.getElementById("analyticsSavingsDuration");
+    select.replaceChildren(...SAVINGS_DURATIONS.map(minutes => {
+        const option = document.createElement("option");
+        option.value = String(minutes);
+        option.textContent = describeDurationChoice(minutes);
+        return option;
+    }));
+    select.value = String(energyAnalytics.savingsMinutes);
 }
 
 // ---------- Loading ----------
@@ -2078,7 +2695,15 @@ function energyViewActive() {
     return Boolean(view) && !view.hidden;
 }
 
+function cancelSavingsRequest() {
+    const request = energyAnalytics.savingsRequest;
+    if (!request) return;
+    energyAnalytics.savingsRequest = null;
+    if (request.controller) request.controller.abort();
+}
+
 function cancelEnergyRequest() {
+    cancelSavingsRequest();
     const request = energyAnalytics.request;
     if (!request) return;
     energyAnalytics.request = null;
@@ -2092,6 +2717,10 @@ function clearLoadedEnergy() {
     energyAnalytics.summary = null;
     energyAnalytics.history = null;
     energyAnalytics.historyError = null;
+    energyAnalytics.recommendations = null;
+    energyAnalytics.recommendationsError = null;
+    energyAnalytics.savings = null;
+    energyAnalytics.savingsError = null;
 }
 
 // Use the fresh list: keep the current device, else the saved one, else
@@ -2122,7 +2751,9 @@ function applyDeviceList(list) {
     return notes.join(" ");
 }
 
-function showEnergyFailure(message, request, historyError) {
+// errors: { history, recommendations, savings }, each the request's error
+// or null.
+function showEnergyFailure(message, request, errors) {
     const sameDevice = energyAnalytics.lastSuccessAt
         && energyAnalytics.loadedDeviceId === energyAnalytics.selectedDeviceId;
     energyAnalytics.needsRefresh = true;
@@ -2138,15 +2769,40 @@ function showEnergyFailure(message, request, historyError) {
     if (summary && !request.summaryReceived && summary.deviceId === energyAnalytics.selectedDeviceId) {
         summary.outdated = true;
     }
-    // The same for the chart; without an earlier chart, the chart says why.
+    // The same for the chart and the two panels; without an earlier
+    // result, each says why.
+    const selected = energyAnalytics.selectedDeviceId;
     if (!request.historyReceived) {
         const history = energyAnalytics.history;
-        if (history && history.deviceId === energyAnalytics.selectedDeviceId) {
+        if (history && history.deviceId === selected) {
             history.outdated = true;
-        } else if (historyError && energyAnalytics.selectedDeviceId) {
+        } else if (errors.history && selected) {
             energyAnalytics.historyError = {
-                deviceId: energyAnalytics.selectedDeviceId,
-                message: `${describeEnergyError(historyError, energyAnalytics.selectedDeviceId)}`
+                deviceId: selected,
+                message: `${describeEnergyError(errors.history, selected)}`
+            };
+        }
+    }
+    if (!request.recommendationsReceived) {
+        const shown = energyAnalytics.recommendations;
+        if (shown && shown.deviceId === selected) {
+            shown.outdated = true;
+        } else if (errors.recommendations && selected) {
+            energyAnalytics.recommendationsError = {
+                deviceId: selected,
+                message: describeEnergyError(errors.recommendations, selected)
+            };
+        }
+    }
+    if (!request.savingsReceived) {
+        const shown = energyAnalytics.savings;
+        if (shown && shown.deviceId === selected && shown.minutes === request.savingsMinutes) {
+            shown.outdated = true;
+        } else if (errors.savings && selected) {
+            energyAnalytics.savingsError = {
+                deviceId: selected,
+                minutes: request.savingsMinutes,
+                message: describeEnergyError(errors.savings, selected)
             };
         }
     }
@@ -2160,6 +2816,7 @@ async function loadEnergyAnalytics(discover, manual = false) {
     const request = {
         kind: discover ? "devices" : "energy",
         manual,
+        savingsMinutes: energyAnalytics.savingsMinutes,
         controller: typeof AbortController === "function" ? new AbortController() : null
     };
     const signal = request.controller ? request.controller.signal : undefined;
@@ -2189,7 +2846,7 @@ async function loadEnergyAnalytics(discover, manual = false) {
         const deviceId = energyAnalytics.selectedDeviceId;
         setAnalyticsStatus("loading", `Loading energy data for ${deviceId}...`);
         renderEnergyData();
-        const { data, failures } = await loadDeviceEnergy(deviceId, signal);
+        const { data, failures } = await loadDeviceEnergy(deviceId, signal, request.savingsMinutes);
         if (energyAnalytics.request !== request) return;
 
         // The figures need only the summary: show it even if another
@@ -2204,10 +2861,29 @@ async function loadEnergyAnalytics(discover, manual = false) {
             energyAnalytics.historyError = null;
             request.historyReceived = true;
         }
+        // The two panels too.
+        if (data.recommendations) {
+            energyAnalytics.recommendations = { deviceId, body: data.recommendations, receivedAt: new Date(), outdated: false };
+            energyAnalytics.recommendationsError = null;
+            request.recommendationsReceived = true;
+        }
+        if (data.savings) {
+            energyAnalytics.savings = {
+                deviceId, minutes: request.savingsMinutes, body: data.savings, receivedAt: new Date(), outdated: false
+            };
+            energyAnalytics.savingsError = null;
+            request.savingsReceived = true;
+        }
         if (failures.length > 0) {
-            const historyFailure = failures.find(failure => failure.name === "history");
-            showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request,
-                historyFailure ? historyFailure.error : null);
+            const errorOf = name => {
+                const failure = failures.find(item => item.name === name);
+                return failure ? failure.error : null;
+            };
+            showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request, {
+                history: errorOf("history"),
+                recommendations: errorOf("recommendations"),
+                savings: errorOf("savings")
+            });
             return;
         }
         energyAnalytics.loadedDeviceId = deviceId;
@@ -2219,7 +2895,8 @@ async function loadEnergyAnalytics(discover, manual = false) {
         if (manual) showNotification(`Energy data refreshed for ${deviceId}.`, "success");
     } catch (error) {
         if (energyAnalytics.request !== request || isAbortError(error)) return;
-        showEnergyFailure(describeEnergyError(error, energyAnalytics.selectedDeviceId), request, error);
+        showEnergyFailure(describeEnergyError(error, energyAnalytics.selectedDeviceId), request,
+            { history: error, recommendations: error, savings: error });
     } finally {
         if (energyAnalytics.request === request) {
             energyAnalytics.request = null;
@@ -2230,9 +2907,66 @@ async function loadEnergyAnalytics(discover, manual = false) {
     }
 }
 
+// A new simulation length: only the simulation is requested again.
+async function loadSavingsSimulation() {
+    const deviceId = energyAnalytics.selectedDeviceId;
+    const minutes = energyAnalytics.savingsMinutes;
+    if (!energyViewActive() || !deviceId || energyAnalytics.request) return;
+    cancelSavingsRequest();
+    const request = {
+        controller: typeof AbortController === "function" ? new AbortController() : null
+    };
+    energyAnalytics.savingsRequest = request;
+    renderSavings();
+    try {
+        const [path, params, validate] = savingsRequest(deviceId, minutes);
+        const body = await fetchEnergyApi(path, params, request.controller ? request.controller.signal : undefined);
+        if (energyAnalytics.savingsRequest !== request) return;
+        if (!validate(body)) throw new EnergyRequestError("malformed");
+        energyAnalytics.savings = { deviceId, minutes, body, receivedAt: new Date(), outdated: false };
+        energyAnalytics.savingsError = null;
+    } catch (error) {
+        if (energyAnalytics.savingsRequest !== request || isAbortError(error)) return;
+        energyAnalytics.savingsError = { deviceId, minutes, message: describeEnergyError(error, deviceId) };
+    } finally {
+        if (energyAnalytics.savingsRequest === request) {
+            energyAnalytics.savingsRequest = null;
+            renderSavings();
+        }
+    }
+}
+
+function savingsMissing() {
+    const deviceId = energyAnalytics.selectedDeviceId;
+    const minutes = energyAnalytics.savingsMinutes;
+    const shown = energyAnalytics.savings;
+    const error = energyAnalytics.savingsError;
+    return Boolean(deviceId)
+        && !(shown && shown.deviceId === deviceId && shown.minutes === minutes)
+        && !(error && error.deviceId === deviceId && error.minutes === minutes);
+}
+
+function onSavingsDurationChange(event) {
+    const minutes = Number(event.target.value);
+    // Only the offered lengths, and not while a full load is running.
+    if (!isSavingsDuration(minutes) || energyAnalytics.request) {
+        event.target.value = String(energyAnalytics.savingsMinutes);
+        return;
+    }
+    if (minutes === energyAnalytics.savingsMinutes) return;
+    energyAnalytics.savingsMinutes = minutes;
+    if (energyAnalytics.selectedDeviceId) loadSavingsSimulation();
+    else renderSavings();
+}
+
 // Runs after every view change (the navigation listener runs first).
 function onEnergyViewChange() {
     if (!energyViewActive()) {
+        if (energyAnalytics.savingsRequest) {
+            // A simulation-only request stops too; it runs again on return.
+            cancelSavingsRequest();
+            renderSavings();
+        }
         if (energyAnalytics.request) {
             // Leaving the view stops its requests; they resume on return.
             cancelEnergyRequest();
@@ -2250,6 +2984,8 @@ function onEnergyViewChange() {
     } else if (energyAnalytics.selectedDeviceId
         && energyAnalytics.loadedDeviceId !== energyAnalytics.selectedDeviceId) {
         loadEnergyAnalytics(false);
+    } else if (energyAnalytics.loadedDeviceId === energyAnalytics.selectedDeviceId && savingsMissing()) {
+        loadSavingsSimulation();
     }
 }
 
@@ -2273,11 +3009,14 @@ function onEnergyRefresh() {
 function initializeEnergyAnalytics() {
     rememberKpiPlaceholders();
     rememberTrendPlaceholder();
+    rememberPanelPlaceholders();
+    renderDurationOptions();
     window.addEventListener("resize", () => {
         if (energyViewActive()) renderEnergyHistory();
     });
     document.getElementById("analyticsDevice").addEventListener("change", onEnergyDeviceChange);
     document.getElementById("analyticsRefresh").addEventListener("click", onEnergyRefresh);
+    document.getElementById("analyticsSavingsDuration").addEventListener("change", onSavingsDurationChange);
     window.addEventListener("hashchange", onEnergyViewChange);
     onEnergyViewChange();
 }
