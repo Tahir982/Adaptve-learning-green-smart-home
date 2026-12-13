@@ -49,7 +49,7 @@ dashboard:
   power readings, with coverage, per period and in 15-minute, hourly or
   daily buckets. Read-only, this computer only. Today's readings are
   simulated, so the figures are simulated energy.
-- 1610 automated tests (pytest).
+- 1689 automated tests (pytest).
 
 **Not implemented:**
 
@@ -142,6 +142,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── api/alert_schemas.py       alert query rules and response models
 │   ├── api/energy_schemas.py      energy query rules and response models
 │   ├── api/recommendation_schemas.py  recommendation query and response models
+│   ├── api/savings_schemas.py  savings simulation query and response models
 │   ├── simulate_savings.py  command line for the savings simulation
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
 │                      telemetry_service.py (authentication, AI and storage),
@@ -151,7 +152,8 @@ Adaptive_Learning_Green_Smart_Home/
 │                      energy_monitoring_service.py (energy summary and history),
 │                      recommendation_rules.py (switch-off rules and parameters),
 │                      recommendation_service.py (reads evidence for the rules),
-│                      savings_simulation.py (hypothetical savings, in memory)
+│                      savings_simulation.py (hypothetical savings, in memory),
+│                      savings_service.py (reads data for the simulation)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -164,7 +166,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1610 tests)
+├── tests/             pytest suite (1689 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -482,6 +484,7 @@ this file: they use temporary databases that are deleted afterwards.
 | GET | `/api/v1/energy/summary` | Fan, LED and combined energy for a period, with coverage and current power; see [Appliance energy](#appliance-energy). **This computer only** |
 | GET | `/api/v1/energy/history` | Fan and LED energy in 15-minute, hourly or daily buckets. **This computer only** |
 | GET | `/api/v1/energy/recommendations` | Rule-based suggestions to switch the Fan or LED off; see [Switch-off recommendations](#switch-off-recommendations). Never switches anything. **This computer only** |
+| GET | `/api/v1/energy/savings-simulation` | Hypothetical savings if the current recommendations were followed; see [Simulated savings](#simulated-savings-hypothetical). Nothing is switched or stored. **This computer only** |
 
 Status codes:
 
@@ -1659,9 +1662,33 @@ database or energy history, and no telemetry is sent. Options:
 `LED` or `both` (default). Exit code 0 printed, 2 invalid input,
 unknown device or database unavailable.
 
-There is no API endpoint: nothing (including the dashboard) needs one
-yet. The calculation is in `backend/services/savings_simulation.py`
-(`simulate`, `simulate_appliance`) and can be called directly.
+The same simulation is available as a read-only API endpoint:
+
+`GET /api/v1/energy/savings-simulation?device_id=sim-room-01&duration_minutes=60`
+
+- `device_id` is required (unknown device: 404); `duration_minutes` is
+  optional, a whole number of minutes from 1 to 1440 written with the
+  digits 0-9 only (default 60). Anything else is rejected (422), as are
+  repeated parameters.
+- The client cannot send a recommendation, a power value or an appliance
+  state: the server evaluates the current switch-off recommendations
+  and reads the latest readings itself, at the time of the request.
+- Like the other energy endpoints it is available only from this
+  computer (the connection's own address; forwarded headers are not
+  trusted), reads the database through a read-only connection, and
+  returns 503 when the database is unavailable and a generic 500 on an
+  unexpected error. If a stored value is outside the simulation's limits
+  (for example more than 5000 W), it returns 422
+  `simulation_not_possible`.
+- The response is the command line's JSON plus `"success": true`. It
+  always contains `"automatic_control": false`, `"stored": false` and
+  `"savings_type": "simulated_potential"`; when no appliance could be
+  simulated (`status` `not_simulated`) `start` and `end` are null.
+
+The command line and the endpoint share one implementation,
+`backend/services/savings_service.py`, which gets recommendations from
+`recommendation_service.py` and runs `simulate()` from
+`backend/services/savings_simulation.py`.
 
 **Scenarios**, for each appliance and the chosen duration:
 
@@ -1752,7 +1779,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1610 tests in about 3½ minutes. The tests load
+The suite currently passes: 1689 tests in about 3½ minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

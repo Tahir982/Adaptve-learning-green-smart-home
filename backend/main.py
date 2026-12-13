@@ -45,6 +45,10 @@ from backend.api.recommendation_schemas import (
     RecommendationQuery,
     RecommendationResponse
 )
+from backend.api.savings_schemas import (
+    SavingsSimulationQuery,
+    SavingsSimulationResponse
+)
 from backend.api.telemetry_schemas import (
     TelemetryRequest,
     TelemetryResponse
@@ -53,7 +57,7 @@ from backend.config import APP_VERSION, load_settings
 from backend.database import initialize_database, utc_timestamp
 from backend.services import (
     alert_service, energy_monitoring_service, history_service,
-    recommendation_service
+    recommendation_service, savings_service, savings_simulation
 )
 from backend.services.history_service import HistoryError
 from backend.logging_config import setup_logging
@@ -989,6 +993,48 @@ def energy_recommendations(query: Annotated[RecommendationQuery, Query()]):
         raise _server_error(RECOMMENDATIONS_ENDPOINT,
                             "Recommendation evaluation failed.")
     return {"success": True, "device_id": query.device_id, **result}
+
+
+# ------------------------------------------------------------------
+# Savings simulation (read-only; this computer only)
+# ------------------------------------------------------------------
+
+# Hypothetical Task 15E simulation of the current Task 15D
+# recommendations (services/savings_service.py, shared with the command
+# line). The client chooses only the device and the duration:
+# recommendations, power values and states come from the stored data.
+# Nothing is switched, stored or sent.
+SAVINGS_ENDPOINT = "GET /api/v1/energy/savings-simulation"
+
+
+@app.get("/api/v1/energy/savings-simulation",
+         response_model=SavingsSimulationResponse,
+         dependencies=ENERGY_GUARDS)
+def energy_savings_simulation(
+        query: Annotated[SavingsSimulationQuery, Query()]):
+    now = savings_service.utc_now()
+    try:
+        report = savings_service.simulation_report(
+            settings.db_path, query.device_id, query.duration_minutes, now)
+    except savings_simulation.SimulationInputError as error:
+        # The duration is checked by the query model, so this is stored
+        # data outside the simulation's limits (e.g. power above 5000 W).
+        # The message is one of the simulation's own fixed texts.
+        logger.warning("Request rejected: %s (HTTP 422, stored data "
+                       "cannot be simulated)", SAVINGS_ENDPOINT)
+        raise RequestValidationError([{
+            "type": "simulation_not_possible",
+            "loc": ("query", "device_id"),
+            "msg": f"The stored readings cannot be simulated: {error}",
+            "input": query.device_id,
+        }]) from None
+    except HistoryError as error:
+        raise _history_failed(SAVINGS_ENDPOINT, error)
+    except Exception:
+        raise _server_error(SAVINGS_ENDPOINT, "Savings simulation failed.")
+    return {"success": True,
+            "duration_minutes": query.duration_minutes,
+            **savings_service.json_ready(report)}
 
 
 if __name__ == "__main__":

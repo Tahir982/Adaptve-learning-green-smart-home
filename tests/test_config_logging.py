@@ -606,6 +606,8 @@ def test_routes_and_methods_unchanged():
         ("/api/v1/energy/history", ("GET",)),
         # Added in Task 15D: loopback clients only, read-only
         ("/api/v1/energy/recommendations", ("GET",)),
+        # Added in Task 15F-B: loopback clients only, read-only
+        ("/api/v1/energy/savings-simulation", ("GET",)),
     }
 
 

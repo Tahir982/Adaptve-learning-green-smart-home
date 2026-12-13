@@ -673,7 +673,9 @@ def test_existing_apis_unchanged(db_path, monkeypatch, run_cli):
         "prediction"]["anomaly_score"] == 0.19430900059564493
     paths_now = set(TestClient(backend.app).get("/openapi.json").json()[
         "paths"])
-    assert not any("simulat" in p or "saving" in p for p in paths_now)
+    # Task 15F-B added exactly one read-only route for the simulation
+    assert [p for p in paths_now if "simulat" in p or "saving" in p] == [
+        "/api/v1/energy/savings-simulation"]
 
 
 def test_readme_documents_the_simulation():
