@@ -49,7 +49,7 @@ dashboard:
   power readings, with coverage, per period and in 15-minute, hourly or
   daily buckets. Read-only, this computer only. Today's readings are
   simulated, so the figures are simulated energy.
-- 1500 automated tests (pytest).
+- 1610 automated tests (pytest).
 
 **Not implemented:**
 
@@ -65,7 +65,8 @@ dashboard:
 - **Energy optimisation.** There are only rule-based switch-off
   recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
   no learned optimisation and no measured savings. With the current
-  occupancy model they will rarely appear.
+  occupancy model they will rarely appear. Savings are only simulated
+  (see [Simulated savings](#simulated-savings-hypothetical)).
 - **Adaptive or online learning.** The models are trained offline once and
   never update while the system runs.
 - **Appliance control.** The system predicts and detects; it doesn't switch
@@ -141,6 +142,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── api/alert_schemas.py       alert query rules and response models
 │   ├── api/energy_schemas.py      energy query rules and response models
 │   ├── api/recommendation_schemas.py  recommendation query and response models
+│   ├── simulate_savings.py  command line for the savings simulation
 │   └── services/      occupancy_service.py, energy_service.py, anomaly_service.py,
 │                      telemetry_service.py (authentication, AI and storage),
 │                      history_service.py (read-only history queries),
@@ -148,7 +150,8 @@ Adaptive_Learning_Green_Smart_Home/
 │                      energy_calculation.py (timestamp-based Fan/LED energy),
 │                      energy_monitoring_service.py (energy summary and history),
 │                      recommendation_rules.py (switch-off rules and parameters),
-│                      recommendation_service.py (reads evidence for the rules)
+│                      recommendation_service.py (reads evidence for the rules),
+│                      savings_simulation.py (hypothetical savings, in memory)
 ├── dashboard/frontend/
 │   ├── index.html     dashboard page
 │   ├── css/style.css
@@ -161,7 +164,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1500 tests)
+├── tests/             pytest suite (1610 tests)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -1637,13 +1640,119 @@ Example (shortened) when the Fan qualifies but the LED does not:
   occupants or hardware.
 - The dashboard does not show recommendations yet.
 
+## Simulated savings (hypothetical)
+
+```powershell
+.\venv\Scripts\python.exe -m backend.simulate_savings --device-id sim-living-room-01
+.\venv\Scripts\python.exe -m backend.simulate_savings --device-id sim-living-room-01 --duration 120 --appliance Fan
+```
+
+Shows how much energy **could** be saved if a current switch-off
+recommendation were followed. It is a calculation on stated
+assumptions: the savings are **potential, not measured**, and
+**No appliance is switched**. The command reads the current
+[switch-off recommendations](#switch-off-recommendations) and the latest
+Fan/LED readings through read-only connections, calculates in memory
+and prints JSON. Results are **not stored**: they never enter the
+database or energy history, and no telemetry is sent. Options:
+`--duration` whole minutes, 1 to 1440 (default 60); `--appliance Fan`,
+`LED` or `both` (default). Exit code 0 printed, 2 invalid input,
+unknown device or database unavailable.
+
+There is no API endpoint: nothing (including the dashboard) needs one
+yet. The calculation is in `backend/services/savings_simulation.py`
+(`simulate`, `simulate_appliance`) and can be called directly.
+
+**Scenarios**, for each appliance and the chosen duration:
+
+- **Baseline:** the appliance stays ON at its current power for the
+  whole duration.
+- **Optimised:** the appliance is switched OFF at the start, **only if
+  a valid switch-off recommendation exists for it**. Without one, the
+  appliance stays ON in both scenarios (status
+  `baseline_only_no_valid_recommendation`, with the recommendation's
+  suppression reasons); no optimised scenario is made up. An appliance
+  that is already OFF is not simulated (`not_applicable_appliance_off`).
+  If its latest reading is too old, the appliance is listed under
+  `not_simulated` (its power is unknown).
+
+potential savings = baseline energy − optimised energy; percentage
+reduction = savings ÷ baseline × 100. In the combined Fan + LED result,
+an appliance without a recommendation stays ON in the optimised total.
+
+**Assumptions:** constant power during the baseline (the latest
+reading); 0 W after the hypothetical switch-off (no standby power);
+no before/after measurements exist. A recommendation given to the
+simulation is checked against the switch-off rules (appliance, rule,
+power, confidence, coverage) and rejected if it does not match.
+
+**Calculation:** the [appliance energy](#appliance-energy) engine
+(`energy_calculation.py`) is the only energy calculation. Each scenario
+is two in-memory readings, at the start and at the end, with the
+maximum gap set to the duration, so the engine holds the power over
+exactly the simulated period. The engine's one-day gap limit is why the
+duration is at most 1440 minutes. The result is labelled
+`"source_label": "simulated"` and `"savings_type": "simulated_potential"`
+with `"automatic_control": false` and `"stored": false`; the source of
+the recommendation's readings is in `recommendation_source_label`.
+
+Example (shortened): the Fan has a recommendation, the LED does not
+(its confidence was below 0.95), 60 minutes:
+
+```json
+{
+  "status": "simulated",
+  "savings_type": "simulated_potential",
+  "automatic_control": false,
+  "stored": false,
+  "duration_minutes": 60,
+  "appliances": [
+    {"appliance_name": "Fan", "status": "simulated",
+     "rule_id": "R1_FAN_UNOCCUPIED", "assumed_power_w": 45.0,
+     "baseline": {"energy_wh": 45.0, "energy_kwh": 0.045},
+     "optimized": {"energy_wh": 0.0, "energy_kwh": 0.0},
+     "potential_savings": {"energy_wh": 45.0, "energy_kwh": 0.045},
+     "percentage_reduction": 100.0},
+    {"appliance_name": "LED",
+     "status": "baseline_only_no_valid_recommendation",
+     "assumed_power_w": 12.0,
+     "baseline": {"energy_wh": 12.0, "energy_kwh": 0.012},
+     "optimized": null, "potential_savings": null,
+     "unavailable_reason": ["confidence_below_threshold"]}
+  ],
+  "totals": {
+    "baseline": {"energy_wh": 57.0, "energy_kwh": 0.057},
+    "optimized": {"energy_wh": 12.0, "energy_kwh": 0.012},
+    "potential_savings": {"energy_wh": 45.0, "energy_kwh": 0.045},
+    "percentage_reduction": 78.94736842105263,
+    "appliances_switched_off_hypothetically": ["Fan"]
+  }
+}
+```
+
+**Potential versus measured savings.** Measured savings would need
+readings of the same room before and after an appliance was really
+switched off, under comparable conditions. None exist: no appliance is
+ever switched by this system and there is no ESP32 hardware yet.
+
+### Limitations
+
+- All current data is simulated; there is no hardware and no real
+  appliance measurement.
+- With the current occupancy model, switch-off recommendations are rare
+  (see above), so the simulation usually reports baseline only.
+- Real appliances do not draw perfectly constant power, may have
+  standby consumption, and would be switched on again when people
+  return; none of this is modelled.
+- The results have not been validated against real use.
+
 ## Automated tests
 
 ```powershell
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1500 tests in about 3 minutes. The tests load
+The suite currently passes: 1610 tests in about 3½ minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
