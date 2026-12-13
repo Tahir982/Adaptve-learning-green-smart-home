@@ -773,12 +773,628 @@ async function runAllDemos() {
 }
 
 
-// 10. INITIALIZE APPLICATION
+// 10. ENERGY ANALYTICS: DEVICES AND READ-ONLY ENERGY DATA
+//
+// GET requests only, to the backend's read-only energy endpoints (they
+// answer only on this computer). Requests start when the Energy Analytics
+// view is shown, when the device changes and when Refresh is pressed;
+// never on the Overview, and there is no polling. Every response is
+// checked against the backend's response models and kept in memory only.
+// No energy figure is displayed yet: the placeholders stay until a later
+// task. Nothing here switches an appliance.
+
+const ENERGY_DEVICE_STORAGE_KEY = "greenSmartHome.energyAnalytics.deviceId";
+// Same rule as the backend (backend/api/telemetry_schemas.py).
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const DEVICE_LIST_LIMIT = 1000; // the backend's largest page size
+// The energy endpoints default to the last 24 hours, the only period
+// offered (a week can exceed the backend's 100,000-reading limit).
+const ENERGY_HISTORY_BUCKET = "1h";
+const ENERGY_SOURCE_LABELS = {
+    esp32: "ESP32",
+    simulated: "simulated",
+    dataset: "dataset",
+    mixed: "mixed sources"
+};
+const TELEMETRY_STATUSES = ["fresh", "stale", "no_readings", "inconsistent", "too_many_readings"];
+const ENERGY_ENDPOINT_LABELS = {
+    summary: "energy summary",
+    history: "energy history",
+    recommendations: "recommendations"
+};
+
+const energyAnalytics = {
+    devices: null,         // validated list from the last successful discovery
+    selectedDeviceId: null,
+    loadedDeviceId: null,  // device whose energy data last loaded completely
+    data: null,            // { summary, history, recommendations }, in memory only
+    lastSuccessAt: null,   // when this page received that data (browser clock)
+    needsRefresh: false,   // the last load failed: wait for Refresh
+    request: null          // the load in progress, if any
+};
+
+class EnergyRequestError extends Error {
+    constructor(kind, status = null, detail = null) {
+        super(kind);
+        this.name = "EnergyRequestError";
+        this.kind = kind;
+        this.status = status;
+        this.detail = detail;
+    }
+}
+
+// ---------- Response checks (shapes from backend/api/*_schemas.py) ----------
+
+function isPlainObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value) {
+    return typeof value === "number" && Number.isFinite(value);
+}
+
+function isOptional(value, check) {
+    return value === null || check(value);
+}
+
+function isText(value) {
+    return typeof value === "string";
+}
+
+function isCount(value) {
+    return Number.isInteger(value) && value >= 0;
+}
+
+function isSourceLabel(value) {
+    return value === null || Object.prototype.hasOwnProperty.call(ENERGY_SOURCE_LABELS, value);
+}
+
+function isEnergyPeriod(period) {
+    return isPlainObject(period)
+        && isText(period.start_time)
+        && isText(period.end_time)
+        && isFiniteNumber(period.seconds);
+}
+
+function isPagination(pagination) {
+    return isPlainObject(pagination)
+        && isCount(pagination.total)
+        && isCount(pagination.returned)
+        && typeof pagination.has_more === "boolean";
+}
+
+// GET /api/v1/devices -> { success, pagination, items: [DeviceItem] }
+function validateDeviceList(body) {
+    if (!isPlainObject(body) || body.success !== true || !Array.isArray(body.items)
+        || !isPagination(body.pagination)) {
+        return null;
+    }
+    const seen = new Set();
+    const devices = [];
+    for (const item of body.items) {
+        if (!isPlainObject(item)
+            || !isText(item.device_id) || !DEVICE_ID_PATTERN.test(item.device_id)
+            || seen.has(item.device_id)
+            || !isText(item.name) || !isText(item.device_type)
+            || !isText(item.created_at) || !isOptional(item.last_seen_at, isText)) {
+            return null;
+        }
+        seen.add(item.device_id);
+        devices.push({
+            device_id: item.device_id,
+            name: item.name,
+            device_type: item.device_type,
+            last_seen_at: item.last_seen_at
+        });
+    }
+    return { devices, hasMore: body.pagination.has_more };
+}
+
+function isApplianceSummary(appliance) {
+    return isPlainObject(appliance)
+        && isCount(appliance.readings_in_period)
+        && isFiniteNumber(appliance.energy_wh)
+        && isFiniteNumber(appliance.energy_kwh)
+        && isOptional(appliance.coverage_percent, isFiniteNumber)
+        && isOptional(appliance.current_power_w, isFiniteNumber)
+        && isSourceLabel(appliance.source_label)
+        && isOptional(appliance.latest_reading, reading => isPlainObject(reading)
+            && isText(reading.received_at)
+            && isFiniteNumber(reading.power_w)
+            && (reading.state === "ON" || reading.state === "OFF"));
+}
+
+// GET /api/v1/energy/summary -> EnergySummaryResponse
+function validateEnergySummary(body, deviceId) {
+    return isPlainObject(body)
+        && body.success === true
+        && body.device_id === deviceId
+        && isEnergyPeriod(body.period)
+        && isSourceLabel(body.source_label)
+        && isPlainObject(body.appliances)
+        && isApplianceSummary(body.appliances.Fan)
+        && isApplianceSummary(body.appliances.LED)
+        && isPlainObject(body.combined)
+        && isFiniteNumber(body.combined.energy_wh)
+        && isFiniteNumber(body.combined.energy_kwh);
+}
+
+// GET /api/v1/energy/history -> EnergyHistoryResponse
+function validateEnergyHistory(body, deviceId) {
+    return isPlainObject(body)
+        && body.success === true
+        && body.device_id === deviceId
+        && isEnergyPeriod(body.period)
+        && isPlainObject(body.filters)
+        && body.filters.bucket === ENERGY_HISTORY_BUCKET
+        && isPagination(body.pagination)
+        && Array.isArray(body.items)
+        && body.items.every(item => isPlainObject(item)
+            && isText(item.bucket_start)
+            && isText(item.bucket_end)
+            && typeof item.is_partial === "boolean"
+            && isPlainObject(item.appliances));
+}
+
+// GET /api/v1/energy/recommendations -> RecommendationResponse
+function validateRecommendations(body, deviceId) {
+    return isPlainObject(body)
+        && body.success === true
+        && body.device_id === deviceId
+        && body.automatic_control === false
+        && isText(body.evaluated_at)
+        && TELEMETRY_STATUSES.includes(body.telemetry_status)
+        && isOptional(body.latest_reading, reading => isPlainObject(reading)
+            && isText(reading.received_at)
+            && isFiniteNumber(reading.age_seconds))
+        && Array.isArray(body.recommendations)
+        && Array.isArray(body.suppressed);
+}
+
+// ---------- Requests ----------
+
+function isAbortError(error) {
+    return Boolean(error) && error.name === "AbortError";
+}
+
+function energyErrorFromResponse(status, body) {
+    const detail = isPlainObject(body) ? body.detail : null;
+    if (status === 403) return new EnergyRequestError("access_denied", status);
+    if (status === 404) return new EnergyRequestError("not_found", status);
+    if (status === 422) {
+        const items = Array.isArray(detail) ? detail : [];
+        const tooMany = items.find(item => isPlainObject(item) && item.type === "too_many_readings");
+        return tooMany
+            ? new EnergyRequestError("too_many_readings", status, isText(tooMany.msg) ? tooMany.msg : null)
+            : new EnergyRequestError("invalid_request", status);
+    }
+    if (status === 503) return new EnergyRequestError("unavailable", status);
+    return new EnergyRequestError("http", status);
+}
+
+async function fetchEnergyApi(path, params, signal) {
+    const query = new URLSearchParams(params).toString();
+    let response;
+    let text;
+    try {
+        response = await fetch(`${API_BASE_URL}${path}?${query}`, {
+            method: "GET",
+            cache: "no-store",
+            signal
+        });
+        text = await response.text();
+    } catch (error) {
+        if (isAbortError(error)) throw error;
+        // No response: backend not running, or the browser blocked it.
+        throw new EnergyRequestError("network");
+    }
+
+    let body;
+    try {
+        body = JSON.parse(text);
+    } catch (error) {
+        body = undefined;
+    }
+    if (!response.ok) throw energyErrorFromResponse(response.status, body);
+    if (body === undefined) throw new EnergyRequestError("malformed", response.status);
+    return body;
+}
+
+async function loadDeviceEnergy(deviceId, signal) {
+    const requests = {
+        summary: ["/api/v1/energy/summary", { device_id: deviceId }, validateEnergySummary],
+        history: ["/api/v1/energy/history", { device_id: deviceId, bucket: ENERGY_HISTORY_BUCKET }, validateEnergyHistory],
+        recommendations: ["/api/v1/energy/recommendations", { device_id: deviceId }, validateRecommendations]
+    };
+    const names = Object.keys(requests);
+    const settled = await Promise.allSettled(names.map(async name => {
+        const [path, params, validate] = requests[name];
+        const body = await fetchEnergyApi(path, params, signal);
+        if (!validate(body, deviceId)) throw new EnergyRequestError("malformed");
+        return body;
+    }));
+
+    const data = {};
+    const failures = [];
+    settled.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+            data[names[index]] = result.value;
+        } else if (isAbortError(result.reason)) {
+            throw result.reason;
+        } else {
+            failures.push({ name: names[index], error: result.reason });
+        }
+    });
+    return { data, failures };
+}
+
+// ---------- Saved device (only the device ID is stored) ----------
+
+function readSavedEnergyDevice() {
+    try {
+        const saved = window.localStorage.getItem(ENERGY_DEVICE_STORAGE_KEY);
+        if (saved === null) return null;
+        if (DEVICE_ID_PATTERN.test(saved)) return saved;
+        window.localStorage.removeItem(ENERGY_DEVICE_STORAGE_KEY);
+    } catch (error) {
+        // Storage unavailable (e.g. blocked): work without it.
+    }
+    return null;
+}
+
+function saveEnergyDevice(deviceId) {
+    try {
+        window.localStorage.setItem(ENERGY_DEVICE_STORAGE_KEY, deviceId);
+    } catch (error) {
+        // Storage unavailable: the choice lasts until the page reloads.
+    }
+}
+
+function forgetSavedEnergyDevice() {
+    try {
+        window.localStorage.removeItem(ENERGY_DEVICE_STORAGE_KEY);
+    } catch (error) {
+        // Nothing stored.
+    }
+}
+
+// ---------- Messages ----------
+
+function describeEnergyError(error, deviceId) {
+    switch (error && error.kind) {
+        case "network":
+            return `The backend at ${API_BASE_URL} could not be reached. Check that it is running, then use Refresh.`;
+        case "access_denied":
+            return "Access denied (HTTP 403): the energy endpoints answer only on the computer running the backend.";
+        case "not_found":
+            return `Device ${deviceId} was not found (HTTP 404). Use Refresh to reload the device list.`;
+        case "too_many_readings":
+            return "The last 24 hours contain too many readings to process in one request (HTTP 422)."
+                + (error.detail ? ` ${error.detail}` : "");
+        case "invalid_request":
+            return "The backend rejected the request as invalid (HTTP 422).";
+        case "unavailable":
+            return "The database is unavailable (HTTP 503). Try again later with Refresh.";
+        case "malformed":
+            return "The backend returned a response in an unexpected format, so it was not used.";
+        case "http":
+            return `Unexpected response from the backend (HTTP ${error.status}).`;
+        default:
+            return "The request failed for an unknown reason.";
+    }
+}
+
+function shortEnergyError(error) {
+    switch (error && error.kind) {
+        case "network": return "backend not reachable";
+        case "access_denied": return "access denied, HTTP 403";
+        case "not_found": return "device not found, HTTP 404";
+        case "too_many_readings": return "too many readings, HTTP 422";
+        case "invalid_request": return "invalid request, HTTP 422";
+        case "unavailable": return "database unavailable, HTTP 503";
+        case "malformed": return "unexpected format";
+        case "http": return `HTTP ${error.status}`;
+        default: return "unknown error";
+    }
+}
+
+function describeEnergyFailures(failures, deviceId) {
+    const kinds = new Set(failures.map(failure => failure.error.kind));
+    if (failures.length === Object.keys(ENERGY_ENDPOINT_LABELS).length && kinds.size === 1) {
+        return describeEnergyError(failures[0].error, deviceId);
+    }
+    const parts = failures.map(failure =>
+        `${ENERGY_ENDPOINT_LABELS[failure.name]} (${shortEnergyError(failure.error)})`);
+    return `Could not load ${parts.join("; ")}. Use Refresh to try again.`;
+}
+
+function formatAge(seconds) {
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 1) return "less than a minute";
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 48) return `${hours} h`;
+    return `${Math.floor(hours / 24)} days`;
+}
+
+function formatStoredTime(text) {
+    const date = new Date(text);
+    if (Number.isNaN(date.getTime())) return null;
+    return date.toLocaleString("en-GB", {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
+}
+
+function describeLoadedEnergy(deviceId, data) {
+    const { summary, recommendations } = data;
+    const readings = summary.appliances.Fan.readings_in_period + summary.appliances.LED.readings_in_period;
+    const hidden = " Energy figures are not displayed in this version.";
+    if (readings === 0) {
+        return {
+            state: "empty",
+            message: `No Fan or LED readings are stored for ${deviceId} in the last 24 hours.`
+        };
+    }
+
+    const latest = recommendations.latest_reading;
+    const latestTime = latest ? formatStoredTime(latest.received_at) : null;
+    const latestText = latest && latestTime
+        ? ` Newest stored reading: ${latestTime} (${formatAge(latest.age_seconds)} old).`
+        : "";
+    if (recommendations.telemetry_status === "stale") {
+        return {
+            state: "stale",
+            message: `No recent readings for ${deviceId}.${latestText}${hidden}`
+        };
+    }
+    return {
+        state: "ready",
+        message: `Energy data received for ${deviceId}.${latestText}${hidden}`
+    };
+}
+
+// ---------- Rendering (status and controls only) ----------
+
+function setAnalyticsStatus(state, message) {
+    document.getElementById("analyticsStatus").dataset.state = state;
+    document.getElementById("analyticsFreshness").textContent = message;
+}
+
+function setAnalyticsSource(label) {
+    const chip = document.getElementById("analyticsSource");
+    if (label === undefined) {
+        chip.className = "chip chip--muted";
+        chip.textContent = "Source: not loaded";
+        return;
+    }
+    if (label === null) {
+        chip.className = "chip chip--muted";
+        chip.textContent = "Source: no readings";
+        return;
+    }
+    chip.className = label === "esp32" ? "chip chip--accent" : "chip chip--demo";
+    chip.textContent = `Source: ${ENERGY_SOURCE_LABELS[label]}`;
+}
+
+function renderLastEnergyUpdate() {
+    const element = document.getElementById("analyticsLastUpdate");
+    const current = energyAnalytics.lastSuccessAt
+        && energyAnalytics.loadedDeviceId === energyAnalytics.selectedDeviceId;
+    element.hidden = !current;
+    element.textContent = current
+        ? `Last successful update: ${formatClock(energyAnalytics.lastSuccessAt)} (time this page received the data)`
+        : "";
+}
+
+function deviceOptionLabel(device) {
+    const name = device.name.trim();
+    return name && name !== device.device_id ? `${name} (${device.device_id})` : device.device_id;
+}
+
+function renderDeviceOptions() {
+    const select = document.getElementById("analyticsDevice");
+    const devices = energyAnalytics.devices || [];
+    const options = devices.map(device => {
+        const option = document.createElement("option");
+        option.value = device.device_id;
+        option.textContent = deviceOptionLabel(device);
+        option.selected = device.device_id === energyAnalytics.selectedDeviceId;
+        return option;
+    });
+    if (options.length === 0) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = energyAnalytics.devices ? "No devices registered" : "No device loaded";
+        options.push(option);
+    }
+    select.replaceChildren(...options);
+}
+
+function updateEnergyControls() {
+    const request = energyAnalytics.request;
+    const discovering = Boolean(request) && request.kind === "devices";
+    setButtonBusy(document.getElementById("analyticsRefresh"), Boolean(request), "Loading...");
+    document.getElementById("analyticsDevice").disabled =
+        discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
+}
+
+// ---------- Loading ----------
+
+function energyViewActive() {
+    const view = document.getElementById("analyticsView");
+    return Boolean(view) && !view.hidden;
+}
+
+function cancelEnergyRequest() {
+    const request = energyAnalytics.request;
+    if (!request) return;
+    energyAnalytics.request = null;
+    if (request.controller) request.controller.abort();
+}
+
+function clearLoadedEnergy() {
+    energyAnalytics.loadedDeviceId = null;
+    energyAnalytics.data = null;
+    energyAnalytics.lastSuccessAt = null;
+}
+
+// Use the fresh list: keep the current device, else the saved one, else
+// the first. Returns a note when a remembered device has disappeared.
+function applyDeviceList(list) {
+    const ids = list.devices.map(device => device.device_id);
+    const current = energyAnalytics.selectedDeviceId;
+    const saved = readSavedEnergyDevice();
+    const notes = [];
+    let selected;
+
+    if (current && ids.includes(current)) {
+        selected = current;
+    } else if (saved && ids.includes(saved)) {
+        selected = saved;
+    } else {
+        const missing = current || saved;
+        if (saved) forgetSavedEnergyDevice();
+        if (missing) notes.push(`Device ${missing} is no longer registered.`);
+        selected = ids.length > 0 ? ids[0] : null;
+    }
+    if (list.hasMore) notes.push(`Showing the first ${DEVICE_LIST_LIMIT} devices.`);
+
+    if (selected !== current) clearLoadedEnergy();
+    energyAnalytics.devices = list.devices;
+    energyAnalytics.selectedDeviceId = selected;
+    renderDeviceOptions();
+    return notes.join(" ");
+}
+
+function showEnergyFailure(message, request) {
+    const sameDevice = energyAnalytics.lastSuccessAt
+        && energyAnalytics.loadedDeviceId === energyAnalytics.selectedDeviceId;
+    energyAnalytics.needsRefresh = true;
+    if (sameDevice) {
+        setAnalyticsStatus("stale", `${message} The status shown is from the last successful update.`);
+    } else {
+        setAnalyticsStatus("error", message);
+        setAnalyticsSource(undefined);
+    }
+    if (request.manual) showNotification(`Refresh failed: ${message}`, "error");
+}
+
+// discover: reload the device list first (first visit and Refresh).
+async function loadEnergyAnalytics(discover, manual = false) {
+    if (!energyViewActive()) return;
+    cancelEnergyRequest();
+
+    const request = {
+        kind: discover ? "devices" : "energy",
+        manual,
+        controller: typeof AbortController === "function" ? new AbortController() : null
+    };
+    const signal = request.controller ? request.controller.signal : undefined;
+    energyAnalytics.request = request;
+    energyAnalytics.needsRefresh = false;
+    updateEnergyControls();
+
+    let note = "";
+    try {
+        if (discover) {
+            setAnalyticsStatus("loading", "Loading registered devices...");
+            const body = await fetchEnergyApi("/api/v1/devices", { limit: DEVICE_LIST_LIMIT }, signal);
+            if (energyAnalytics.request !== request) return;
+            const list = validateDeviceList(body);
+            if (!list) throw new EnergyRequestError("malformed");
+            note = applyDeviceList(list);
+            if (!energyAnalytics.selectedDeviceId) {
+                setAnalyticsStatus("empty",
+                    "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+                setAnalyticsSource(undefined);
+                return;
+            }
+            request.kind = "energy";
+            updateEnergyControls();
+        }
+
+        const deviceId = energyAnalytics.selectedDeviceId;
+        setAnalyticsStatus("loading", `Loading energy data for ${deviceId}...`);
+        const { data, failures } = await loadDeviceEnergy(deviceId, signal);
+        if (energyAnalytics.request !== request) return;
+
+        if (failures.length > 0) {
+            showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request);
+            return;
+        }
+        energyAnalytics.loadedDeviceId = deviceId;
+        energyAnalytics.data = data;
+        energyAnalytics.lastSuccessAt = new Date();
+        const loaded = describeLoadedEnergy(deviceId, data);
+        setAnalyticsStatus(loaded.state, `${note ? `${note} ` : ""}${loaded.message}`);
+        setAnalyticsSource(data.summary.source_label);
+        if (manual) showNotification(`Energy data refreshed for ${deviceId}.`, "success");
+    } catch (error) {
+        if (energyAnalytics.request !== request || isAbortError(error)) return;
+        showEnergyFailure(describeEnergyError(error, energyAnalytics.selectedDeviceId), request);
+    } finally {
+        if (energyAnalytics.request === request) {
+            energyAnalytics.request = null;
+            updateEnergyControls();
+            renderLastEnergyUpdate();
+        }
+    }
+}
+
+// Runs after every view change (the navigation listener runs first).
+function onEnergyViewChange() {
+    if (!energyViewActive()) {
+        if (energyAnalytics.request) {
+            // Leaving the view stops its requests; they resume on return.
+            cancelEnergyRequest();
+            updateEnergyControls();
+            setAnalyticsStatus("idle", "Loading stopped when you left this view. It continues when you return.");
+        }
+        return;
+    }
+    if (energyAnalytics.request || energyAnalytics.needsRefresh) return;
+    if (!energyAnalytics.devices) {
+        loadEnergyAnalytics(true);
+    } else if (energyAnalytics.selectedDeviceId
+        && energyAnalytics.loadedDeviceId !== energyAnalytics.selectedDeviceId) {
+        loadEnergyAnalytics(false);
+    }
+}
+
+function onEnergyDeviceChange(event) {
+    const deviceId = event.target.value;
+    const known = (energyAnalytics.devices || []).some(device => device.device_id === deviceId);
+    if (!known || deviceId === energyAnalytics.selectedDeviceId) return;
+    energyAnalytics.selectedDeviceId = deviceId;
+    clearLoadedEnergy();
+    renderLastEnergyUpdate();
+    saveEnergyDevice(deviceId);
+    loadEnergyAnalytics(false);
+}
+
+function onEnergyRefresh() {
+    if (energyAnalytics.request) return; // one load at a time
+    loadEnergyAnalytics(true, true);
+}
+
+function initializeEnergyAnalytics() {
+    document.getElementById("analyticsDevice").addEventListener("change", onEnergyDeviceChange);
+    document.getElementById("analyticsRefresh").addEventListener("click", onEnergyRefresh);
+    window.addEventListener("hashchange", onEnergyViewChange);
+    onEnergyViewChange();
+}
+
+
+// 11. INITIALIZE APPLICATION
 
 document.addEventListener("DOMContentLoaded", function () {
 
     updateCurrentDate();
     initializeNavigation();
+    initializeEnergyAnalytics();
     renderOccupancyInputs();
     renderEnergyChart();
 

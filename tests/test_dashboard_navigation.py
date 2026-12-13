@@ -355,8 +355,9 @@ def test_no_numeric_energy_values_in_view(analytics):
         r"\d[\d.,]*\s*(?:kWh|Wh|W|%|PKR|Rs)(?![A-Za-z])", re.IGNORECASE
     )
     assert number_with_unit.findall(text) == []
-    # The only figures in the view are the period choices.
-    assert sorted(set(re.findall(r"\d+", text))) == ["24", "7"]
+    # The only figure in the view is the period. (Task 15F-D removed the
+    # "Last 7 days" choice: a week can exceed the backend's reading limit.)
+    assert sorted(set(re.findall(r"\d+", text))) == ["24"]
 
 
 def test_trend_chart_has_no_drawn_data(analytics_html):
@@ -436,19 +437,36 @@ def test_navigation_sends_no_requests(navigation_js):
 # No new requests anywhere in app.js
 # ---------------------------------------------------------------
 
+def _energy_section(app_js):
+    start = app_js.index("// 10. ENERGY ANALYTICS")
+    return app_js[start:app_js.index("// 11. INITIALIZE APPLICATION", start)]
+
+
 def test_app_js_requests_are_unchanged(app_js):
-    assert app_js.count("fetch(") == 2
+    # Updated in Task 15F-D: one more fetch, the Energy Analytics GET
+    # requests (fetchEnergyApi); the health check and the demo POST are
+    # unchanged.
+    assert app_js.count("fetch(") == 3
     assert "fetch(`${API_BASE_URL}/health`)" in app_js
     assert "fetch(`${API_BASE_URL}${path}`, {" in app_js
+    assert "fetch(`${API_BASE_URL}${path}?${query}`, {" in _energy_section(app_js)
     assert app_js.count('method: "POST"') == 1
+    assert app_js.count('method: "GET"') == 1
     assert app_js.count("postPrediction(") == 4  # definition and three demos
 
 
 def test_app_js_does_not_call_energy_apis(app_js):
-    assert "/api/v1/" not in app_js
+    # Updated in Task 15F-D: energy API calls exist, but only in the
+    # Energy Analytics section, and nothing streams or polls.
+    energy = _energy_section(app_js)
+    outside = app_js.replace(energy, "")
+    assert "/api/v1/" not in outside
+    for name in ("analyticsDevice", "analyticsRefresh", "localStorage"):
+        assert name not in outside
     for forbidden in ("XMLHttpRequest", "EventSource", "WebSocket", "setInterval",
-                      "sendBeacon", "analyticsDevice", "analyticsRefresh"):
+                      "sendBeacon"):
         assert forbidden not in app_js
+    assert "setTimeout" not in energy
 
 
 # ---------------------------------------------------------------
@@ -469,9 +487,10 @@ def test_overview_demo_function_is_unchanged(app_js, name):
 
 
 def test_overview_initialisation_is_kept(app_js):
-    start = app_js.index("// 10. INITIALIZE APPLICATION")
+    start = app_js.index("// 11. INITIALIZE APPLICATION")  # 10 before Task 15F-D
     init = app_js[start:]
-    for call in ("updateCurrentDate();", "initializeNavigation();", "renderOccupancyInputs();",
+    for call in ("updateCurrentDate();", "initializeNavigation();",
+                 "initializeEnergyAnalytics();", "renderOccupancyInputs();",
                  "renderEnergyChart();", "checkApiHealth();",
                  'getElementById("runAllButton").addEventListener("click", runAllDemos)'):
         assert call in init

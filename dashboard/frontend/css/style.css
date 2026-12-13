@@ -1503,6 +1503,28 @@ button {
     box-shadow: var(--shadow-sm);
 }
 
+.analytics-status[data-state="loading"] {
+    border-color: var(--accent-line);
+}
+
+.analytics-status[data-state="empty"],
+.analytics-status[data-state="stale"] {
+    box-shadow: inset 3px 0 0 var(--amber), var(--shadow-sm);
+}
+
+.analytics-status[data-state="error"] {
+    box-shadow: inset 3px 0 0 var(--danger), var(--shadow-sm);
+}
+
+.analytics-status[data-state="ready"] {
+    box-shadow: inset 3px 0 0 var(--accent), var(--shadow-sm);
+}
+
+.analytics-status-updated {
+    color: var(--muted);
+    font-size: 12.5px;
+}
+
 .analytics-status-main {
     display: flex;
     align-items: center;

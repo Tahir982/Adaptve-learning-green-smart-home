@@ -408,7 +408,6 @@
                                 <span class="field-label">Period</span>
                                 <select class="field-control" id="analyticsPeriod" disabled>
                                     <option value="24h">Last 24 hours</option>
-                                    <option value="7d">Last 7 days</option>
                                 </select>
                             </label>
                             <button type="button" class="btn btn--secondary" id="analyticsRefresh" data-label="Refresh" disabled>
@@ -424,6 +423,7 @@
                             <span class="analytics-status-text" id="analyticsFreshness">
                                 Telemetry status will appear when a device is selected.
                             </span>
+                            <span class="analytics-status-updated" id="analyticsLastUpdate" hidden></span>
                         </div>
                         <span class="analytics-status-note" id="analyticsControlNote">
                             <svg class="icon"><use href="#i-lock"/></svg>

@@ -50,9 +50,10 @@ dashboard:
   daily buckets. Read-only, this computer only. Today's readings are
   simulated, so the figures are simulated energy.
 - Dashboard navigation between two views, **Overview** (the default) and
-  **Energy Analytics** (see [Dashboard views](#dashboard-views)). The
-  Energy Analytics view is a layout only: it shows no data yet.
-- 1770 automated tests (pytest).
+  **Energy Analytics** (see [Dashboard views](#dashboard-views)). Energy
+  Analytics lists the registered devices and loads the selected device's
+  energy data from the backend, but doesn't display energy figures yet.
+- 1814 automated tests (pytest).
 
 **Not implemented:**
 
@@ -62,10 +63,11 @@ dashboard:
 - **Live sensor data.** No physical sensor is connected and no real
   appliance has been measured. The dashboard demonstrations use fixed
   inputs; the simulator sends synthetic readings.
-- **Dashboard history, alerts and energy.** The history, alert and
-  energy endpoints exist, but the dashboard doesn't use them yet: the
-  Energy Analytics view has empty placeholders and makes no requests.
-  There is no remote (network) access to them.
+- **Dashboard history, alerts and energy.** The dashboard doesn't use the
+  history or alert endpoints. Energy Analytics requests the energy data
+  but shows only its status; the figures, chart, recommendations and
+  savings are still placeholders. There is no remote (network) access to
+  these endpoints.
 - **Energy optimisation.** There are only rule-based switch-off
   recommendations (see [Switch-off recommendations](#switch-off-recommendations)),
   no learned optimisation and no measured savings. With the current
@@ -171,7 +173,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1770 tests)
+├── tests/             pytest suite (1814 tests; tests/frontend/ holds the browser test page)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -299,21 +301,59 @@ and the browser's back and forward buttons switch views:
 | View | Address | Contents |
 | --- | --- | --- |
 | Overview (default) | `index.html` or `index.html#overview` | the three model demonstrations, unchanged |
-| Energy Analytics | `index.html#energy` | Fan and LED energy layout (placeholders only) |
+| Energy Analytics | `index.html#energy` | device selection and energy data status (figures still placeholders) |
 
 Any other hash shows the Overview. On a narrow screen, choosing a view
 closes the navigation drawer. Occupancy, Appliances and Anomaly Alerts are
 still marked "In development" and only show a notice.
 
-**The Energy Analytics view is structure only.** It has a device and
-period selector and a Refresh button (all disabled), a source and freshness
-line, four figures (current power, today's energy, period energy, data
-coverage), a Fan and LED comparison, an energy trend chart area, switch-off
-recommendations and simulated potential savings. Each shows a dash or
-"Data will appear when a device is selected and telemetry is available."
-It sends no requests and contains no energy values, chart data,
-recommendations or savings figures. Connecting it to the
-[energy endpoints](#appliance-energy) is a separate, later step.
+The Energy Analytics view has a device selector, a period (the last 24
+hours only), a Refresh button, a status line, four figures (current power,
+today's energy, period energy, data coverage), a Fan and LED comparison, an
+energy trend chart area, switch-off recommendations and simulated potential
+savings.
+
+**What works so far: devices and data loading.** The figures, chart,
+recommendations and savings still show a dash or "Data will appear when a
+device is selected and telemetry is available": the data is loaded and
+checked, but not displayed yet.
+
+- **Devices.** The first time the view is opened, the dashboard requests
+  `GET /api/v1/devices` and lists the devices it returns (sorted by ID). If
+  there are none, it says so. Being listed only means the device is in the
+  database, not that it is connected.
+- **Selected device.** The dashboard picks the device chosen last time if
+  it is still in the list, otherwise the first one. Only a device you
+  choose yourself is remembered, and only its ID is stored (browser
+  `localStorage`, key `greenSmartHome.energyAnalytics.deviceId`). No
+  response is stored.
+- **Energy data.** For the selected device it requests, at the same time,
+  `GET /api/v1/energy/summary`, `GET /api/v1/energy/history` (`bucket=1h`)
+  and `GET /api/v1/energy/recommendations`, each for the default last 24
+  hours. A week is not offered: it can exceed the backend's 100,000-reading
+  limit. Each response is checked against the backend's response format
+  and kept in memory only; one in an unexpected format is not used.
+- **Status line.** It shows the source (for example "simulated"), whether
+  readings are recent, how old the newest stored reading is, and "Last
+  successful update", the time the page received the data. It shows
+  distinct messages for: backend not reachable, access denied (403), device
+  not found (404), invalid request or too many readings (422), database
+  unavailable (503), other HTTP errors, unexpected responses, no devices,
+  and a device without readings. If a refresh fails, the earlier result is
+  kept and marked as out of date.
+- **When requests are sent.** Only while Energy Analytics is shown: when
+  it is first opened, when the device changes and when Refresh is pressed
+  (Refresh reloads the device list and the data). Nothing is requested on
+  the Overview, and nothing polls. Returning to the view doesn't reload,
+  unless leaving it interrupted a load. After an error, only Refresh tries
+  again.
+- **Overlapping requests.** Leaving the view cancels its requests. A new
+  device choice cancels the previous one's requests, and an answer that
+  arrives late for an earlier choice is ignored. Refresh is disabled while
+  a load is running.
+
+The status line at the top of the page ("API online") is still the
+existing health check, run once when the page loads.
 
 The view states that no appliance is switched automatically and that the
 Overview's Energy Forecasting card (a model trained on the UCI whole-house
@@ -322,9 +362,17 @@ dataset) is separate from Fan and LED monitoring.
 Views are switched by `js/app.js` alone (no framework and no new
 dependency). `tests/test_dashboard_navigation.py` checks the markup and
 code statically, including that the Overview markup and demonstration
-functions are unchanged. Clicking, back and forward, the mobile drawer and
-the layout at 1440, 768 and 375 pixels wide were checked by hand in a
-browser.
+functions are unchanged.
+
+`tests/test_energy_analytics_frontend.py` runs the real dashboard in a
+headless Chrome or Edge (from `tests/frontend/`). Only `fetch` is
+replaced; it answers with real backend responses produced by TestClient
+from a temporary database. It covers device loading, saved selections,
+every error case above, Refresh, cancellation and late answers, and checks
+that the Overview demonstrations send the same requests as before. These
+tests are skipped if neither browser is installed; set
+`SMART_HOME_TEST_BROWSER` to a browser executable to choose one. The layout
+at 1440, 768 and 375 pixels wide was checked by hand in a browser.
 
 ## Configuration
 
@@ -1820,7 +1868,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1770 tests in about 3½ minutes. The tests load
+The suite currently passes: 1814 tests in about 3½ minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 
