@@ -51,9 +51,10 @@ dashboard:
   simulated, so the figures are simulated energy.
 - Dashboard navigation between two views, **Overview** (the default) and
   **Energy Analytics** (see [Dashboard views](#dashboard-views)). Energy
-  Analytics lists the registered devices and loads the selected device's
-  energy data from the backend, but doesn't display energy figures yet.
-- 1814 automated tests (pytest).
+  Analytics lists the registered devices and shows the selected device's
+  Fan and LED energy summary for the last 24 hours (figures and a Fan/LED
+  comparison). History, recommendations and savings are not displayed yet.
+- 1832 automated tests (pytest).
 
 **Not implemented:**
 
@@ -173,7 +174,7 @@ Adaptive_Learning_Green_Smart_Home/
 │   ├── client.py      HTTP client (httpx) with safe retries
 │   ├── main.py        command line: python -m simulator.main
 │   └── verify.py      read-only database check: python -m simulator.verify
-├── tests/             pytest suite (1814 tests; tests/frontend/ holds the browser test page)
+├── tests/             pytest suite (1832 tests; tests/frontend/ holds the browser test page)
 ├── logs/              backend.log, created at runtime (not in Git)
 ├── data/              smart_home.db, created at runtime (not in Git)
 ├── hardware/          esp32/ and circuit_simulation/ (empty: planned work)
@@ -301,7 +302,7 @@ and the browser's back and forward buttons switch views:
 | View | Address | Contents |
 | --- | --- | --- |
 | Overview (default) | `index.html` or `index.html#overview` | the three model demonstrations, unchanged |
-| Energy Analytics | `index.html#energy` | device selection and energy data status (figures still placeholders) |
+| Energy Analytics | `index.html#energy` | device selection, energy figures and the Fan/LED comparison |
 
 Any other hash shows the Overview. On a narrow screen, choosing a view
 closes the navigation drawer. Occupancy, Appliances and Anomaly Alerts are
@@ -309,14 +310,14 @@ still marked "In development" and only show a notice.
 
 The Energy Analytics view has a device selector, a period (the last 24
 hours only), a Refresh button, a status line, four figures (current power,
-today's energy, period energy, data coverage), a Fan and LED comparison, an
-energy trend chart area, switch-off recommendations and simulated potential
-savings.
+energy over the last 24 hours, data coverage, data source), a Fan and LED
+comparison, an energy trend chart area, switch-off recommendations and
+simulated potential savings.
 
-**What works so far: devices and data loading.** The figures, chart,
-recommendations and savings still show a dash or "Data will appear when a
-device is selected and telemetry is available": the data is loaded and
-checked, but not displayed yet.
+**What works so far: devices, data loading, the figures and the Fan/LED
+comparison.** The chart, recommendations and savings still show "Data will
+appear when a device is selected and telemetry is available": that data is
+loaded and checked, but not displayed yet.
 
 - **Devices.** The first time the view is opened, the dashboard requests
   `GET /api/v1/devices` and lists the devices it returns (sorted by ID). If
@@ -351,6 +352,38 @@ checked, but not displayed yet.
   device choice cancels the previous one's requests, and an answer that
   arrives late for an earlier choice is ignored. Refresh is disabled while
   a load is running.
+
+**Figures and comparison.** They come only from
+`GET /api/v1/energy/summary`, with the backend's own values; nothing is
+estimated. The period is the backend's default, a rolling 24 hours ending
+when the request is answered, not a calendar day.
+
+- **Current power** is Fan + LED `current_power_w`, shown only when both
+  are available. The backend gives an appliance's current power only if
+  its latest reading is at most 60 s old; otherwise the total shows a dash
+  and the appliance that is available is named with its value.
+- **Energy, last 24 hours** is `combined.energy_wh` (or `energy_kwh` from
+  1,000 Wh). It covers measured time only: the backend holds each reading
+  for at most 60 s and does not fill gaps. If one appliance has no
+  measured time, the total is marked as covering the other one only.
+- **Data coverage** is `combined.lowest_coverage_percent`, the lower of the
+  Fan's and LED's share of the period covered by readings, with the
+  longest unmeasured time. A value below 100 % is never rounded up to 100.
+- **Data source** is the summary's `source_label`. Simulated readings are
+  labelled "Simulated readings, not hardware measurements"; ESP32 readings
+  are described as reported by a device, never as connected.
+- **Fan and LED comparison.** For each appliance: energy (both in the same
+  unit), a bar on a shared scale (the larger energy is the full bar),
+  current power, coverage, average power while measured, source, latest
+  reading and the number of readings. An appliance without measured time
+  shows "Not measured" and a hatched bar, never 0 Wh; a measured 0 Wh shows
+  0 and an empty bar. A positive value too small to show is shown as
+  "< 0.1", not 0.
+- **No data, errors.** Without readings, the figures show a dash with the
+  reason. A summary in an unexpected format is not shown. If a refresh
+  fails, the earlier figures stay, dimmed, under an "Out of date" note with
+  the time they were received. While another device loads, its figures are
+  not shown.
 
 The status line at the top of the page ("API online") is still the
 existing health check, run once when the page loads.
@@ -1868,7 +1901,7 @@ ever switched by this system and there is no ESP32 hardware yet.
 .\venv\Scripts\python.exe -m pytest
 ```
 
-The suite currently passes: 1814 tests in about 3½ minutes. The tests load
+The suite currently passes: 1832 tests in about 3½ minutes. The tests load
 the real model files and use FastAPI's TestClient, so you don't need to start
 the backend first.
 

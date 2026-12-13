@@ -74,8 +74,8 @@ ANALYTICS_IDS = [
     "analyticsControlNote",
     "analyticsKpis",
     "kpiCurrentPower",
-    "kpiToday",
-    "kpiPeriod",
+    "kpiEnergy",   # Task 15F-E: was kpiToday ("Today's energy")
+    "kpiSource",   # Task 15F-E: was kpiPeriod ("Period energy")
     "kpiCoverage",
     "analyticsComparison",
     "comparisonFan",
@@ -89,7 +89,8 @@ ANALYTICS_IDS = [
     "analyticsUciNote",
 ]
 
-KPI_LABELS = ["Current power", "Today's energy", "Period energy", "Data coverage"]
+# Task 15F-E: the period is a rolling 24 hours, not a calendar day.
+KPI_LABELS = ["Current power", "Energy, last 24 hours", "Data coverage", "Data source"]
 
 
 # ---------------------------------------------------------------
@@ -338,14 +339,14 @@ def test_uci_forecast_is_described_as_separate(analytics_html):
 # ---------------------------------------------------------------
 
 def test_kpi_values_are_empty_placeholders(analytics_html):
-    for value_id in ("kpiCurrentPowerValue", "kpiTodayValue", "kpiPeriodValue", "kpiCoverageValue"):
+    for value_id in ("kpiCurrentPowerValue", "kpiEnergyValue", "kpiCoverageValue", "kpiSourceValue"):
         match = re.search(rf'<span id="{value_id}">([^<]*)</span>', analytics_html)
         assert match, value_id
         assert match.group(1) == "&mdash;"
 
 
 def test_kpi_cards_start_empty(analytics):
-    for kpi_id in ("kpiCurrentPower", "kpiToday", "kpiPeriod", "kpiCoverage"):
+    for kpi_id in ("kpiCurrentPower", "kpiEnergy", "kpiCoverage", "kpiSource"):
         assert _by_id(analytics, kpi_id).get("data-state") == "empty"
 
 
@@ -357,7 +358,8 @@ def test_no_numeric_energy_values_in_view(analytics):
     assert number_with_unit.findall(text) == []
     # The only figure in the view is the period. (Task 15F-D removed the
     # "Last 7 days" choice: a week can exceed the backend's reading limit.)
-    assert sorted(set(re.findall(r"\d+", text))) == ["24"]
+    # Task 15F-E adds "60 s", the backend's limit for current power.
+    assert sorted(set(re.findall(r"\d+", text))) == ["24", "60"]
 
 
 def test_trend_chart_has_no_drawn_data(analytics_html):

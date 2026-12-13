@@ -780,8 +780,9 @@ async function runAllDemos() {
 // view is shown, when the device changes and when Refresh is pressed;
 // never on the Overview, and there is no polling. Every response is
 // checked against the backend's response models and kept in memory only.
-// No energy figure is displayed yet: the placeholders stay until a later
-// task. Nothing here switches an appliance.
+// The summary fills the figures and the Fan/LED comparison (Task 15F-E);
+// history, recommendations and savings are not displayed yet. Nothing here
+// switches an appliance.
 
 const ENERGY_DEVICE_STORAGE_KEY = "greenSmartHome.energyAnalytics.deviceId";
 // Same rule as the backend (backend/api/telemetry_schemas.py).
@@ -809,6 +810,7 @@ const energyAnalytics = {
     loadedDeviceId: null,  // device whose energy data last loaded completely
     data: null,            // { summary, history, recommendations }, in memory only
     lastSuccessAt: null,   // when this page received that data (browser clock)
+    summary: null,         // { deviceId, body, receivedAt, outdated } shown in the figures
     needsRefresh: false,   // the last load failed: wait for Refresh
     request: null          // the load in progress, if any
 };
@@ -890,17 +892,40 @@ function validateDeviceList(body) {
     return { devices, hasMore: body.pagination.has_more };
 }
 
+function isNonNegative(value) {
+    return isFiniteNumber(value) && value >= 0;
+}
+
+function isPercent(value) {
+    return isFiniteNumber(value) && value >= 0 && value <= 100;
+}
+
+function isSourceList(value) {
+    return Array.isArray(value) && value.every(source => isText(source)
+        && source !== "mixed" && Object.prototype.hasOwnProperty.call(ENERGY_SOURCE_LABELS, source));
+}
+
+function isEnergyBySource(value) {
+    return isPlainObject(value) && Object.values(value).every(isNonNegative);
+}
+
 function isApplianceSummary(appliance) {
     return isPlainObject(appliance)
         && isCount(appliance.readings_in_period)
-        && isFiniteNumber(appliance.energy_wh)
-        && isFiniteNumber(appliance.energy_kwh)
-        && isOptional(appliance.coverage_percent, isFiniteNumber)
-        && isOptional(appliance.current_power_w, isFiniteNumber)
+        && isNonNegative(appliance.energy_wh)
+        && isNonNegative(appliance.energy_kwh)
+        && isNonNegative(appliance.measured_seconds)
+        && isNonNegative(appliance.unmeasured_seconds)
+        && isOptional(appliance.average_power_w, isNonNegative)
+        && isOptional(appliance.coverage_percent, isPercent)
+        && isOptional(appliance.current_power_w, isNonNegative)
+        && isEnergyBySource(appliance.energy_wh_by_source)
+        && isSourceList(appliance.sources)
         && isSourceLabel(appliance.source_label)
         && isOptional(appliance.latest_reading, reading => isPlainObject(reading)
             && isText(reading.received_at)
-            && isFiniteNumber(reading.power_w)
+            && isNonNegative(reading.power_w)
+            && isNonNegative(reading.age_seconds)
             && (reading.state === "ON" || reading.state === "OFF"));
 }
 
@@ -915,8 +940,9 @@ function validateEnergySummary(body, deviceId) {
         && isApplianceSummary(body.appliances.Fan)
         && isApplianceSummary(body.appliances.LED)
         && isPlainObject(body.combined)
-        && isFiniteNumber(body.combined.energy_wh)
-        && isFiniteNumber(body.combined.energy_kwh);
+        && isNonNegative(body.combined.energy_wh)
+        && isNonNegative(body.combined.energy_kwh)
+        && isOptional(body.combined.lowest_coverage_percent, isPercent);
 }
 
 // GET /api/v1/energy/history -> EnergyHistoryResponse
@@ -1131,7 +1157,6 @@ function formatStoredTime(text) {
 function describeLoadedEnergy(deviceId, data) {
     const { summary, recommendations } = data;
     const readings = summary.appliances.Fan.readings_in_period + summary.appliances.LED.readings_in_period;
-    const hidden = " Energy figures are not displayed in this version.";
     if (readings === 0) {
         return {
             state: "empty",
@@ -1147,12 +1172,12 @@ function describeLoadedEnergy(deviceId, data) {
     if (recommendations.telemetry_status === "stale") {
         return {
             state: "stale",
-            message: `No recent readings for ${deviceId}.${latestText}${hidden}`
+            message: `No recent readings for ${deviceId}.${latestText}`
         };
     }
     return {
         state: "ready",
-        message: `Energy data received for ${deviceId}.${latestText}${hidden}`
+        message: `Energy data received for ${deviceId}.${latestText}`
     };
 }
 
@@ -1221,6 +1246,304 @@ function updateEnergyControls() {
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
 }
 
+// ---------- Figures and Fan/LED comparison (summary only) ----------
+//
+// Meanings (backend/services/energy_calculation.py and
+// energy_monitoring_service.py):
+// * energy_wh / energy_kwh: energy of the held readings in the period
+//   (each reading's power held until the next, at most max_gap_seconds).
+//   Time without a held reading is unmeasured, never filled in, so an
+//   appliance with measured_seconds 0 has no measurement: its 0 Wh is
+//   shown as "Not measured", never as zero use.
+// * coverage_percent: measured time as a share of the period;
+//   combined.lowest_coverage_percent: the lower of Fan and LED.
+// * average_power_w: energy / measured time (null when nothing measured).
+// * current_power_w: the latest reading's power if that reading is at most
+//   max_gap_seconds (60 s) old when the request is answered, else null.
+// * source_label: "esp32", "simulated", "dataset", "mixed" or null.
+
+const ENERGY_APPLIANCES = ["Fan", "LED"];
+const ENERGY_SOURCE_NAMES = {
+    esp32: "ESP32",
+    simulated: "Simulated",
+    dataset: "Dataset",
+    mixed: "Mixed"
+};
+const DAY_SECONDS = 24 * 60 * 60;
+const KPI_PLACEHOLDERS = {};
+
+function isMeasured(appliance) {
+    return appliance.measured_seconds > 0;
+}
+
+// One unit for every energy value on the page, so Fan, LED and the total
+// are compared at the same precision.
+function energyUnit(summary) {
+    return summary.combined.energy_wh >= 1000 ? "kWh" : "Wh";
+}
+
+function formatEnergy(item, unit) {
+    const value = unit === "kWh" ? item.energy_kwh : item.energy_wh;
+    const digits = unit === "kWh" ? 3 : 1;
+    return formatSmall(value, digits);
+}
+
+// Never round a positive value down to a zero.
+function formatSmall(value, digits) {
+    const step = 10 ** -digits;
+    if (value > 0 && value < step / 2) return `< ${formatNumber(step, digits)}`;
+    return formatNumber(value, digits);
+}
+
+function formatPower(watts) {
+    return `${formatNumber(watts, 1)} W`;
+}
+
+// Never round a part of the period up to all of it, or down to none.
+function formatCoverage(value) {
+    if (value < 100 && value > 99.95) return "> 99.9";
+    return formatSmall(value, 1);
+}
+
+function formatPercent(value) {
+    return `${formatCoverage(value)} %`;
+}
+
+function formatDuration(seconds) {
+    const total = Math.round(seconds);
+    if (total < 60) return `${total} s`;
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return rest ? `${hours} h ${rest} min` : `${hours} h`;
+}
+
+function describeEnergyPeriod(period) {
+    const end = formatStoredTime(period.end_time);
+    const span = period.seconds === DAY_SECONDS ? "rolling 24 hours" : formatDuration(period.seconds);
+    return end ? `${span} to ${end}` : span;
+}
+
+function describeSource(label) {
+    if (label === null) return "No readings";
+    return ENERGY_SOURCE_NAMES[label];
+}
+
+function sourceNote(summary) {
+    switch (summary.source_label) {
+        case "simulated":
+            return "Simulated readings, not hardware measurements.";
+        case "esp32":
+            return "Readings reported by an ESP32 device.";
+        case "dataset":
+            return "Readings replayed from a dataset.";
+        case "mixed":
+            return `Readings from more than one source: ${summary.sources.join(", ")}.`;
+        default:
+            return "No readings in this period.";
+    }
+}
+
+function setKpi(id, state, value, unit, meta) {
+    document.getElementById(id).dataset.state = state;
+    document.getElementById(`${id}Value`).textContent = value;
+    const unitElement = document.getElementById(`${id}Unit`);
+    if (unitElement) {
+        unitElement.textContent = unit || "";
+        unitElement.hidden = !unit;
+    }
+    document.getElementById(`${id}Meta`).textContent = meta;
+}
+
+function resetKpis(loading) {
+    Object.entries(KPI_PLACEHOLDERS).forEach(([id, placeholder]) => {
+        setKpi(id, loading ? "loading" : "empty", "—", placeholder.unit,
+            loading ? "Loading..." : placeholder.meta);
+    });
+}
+
+function renderCurrentPowerKpi(summary) {
+    const fan = summary.appliances.Fan.current_power_w;
+    const led = summary.appliances.LED.current_power_w;
+    if (fan !== null && led !== null) {
+        setKpi("kpiCurrentPower", "ready", formatNumber(fan + led, 1), "W",
+            `Fan ${formatPower(fan)} + LED ${formatPower(led)}, readings at most 60 s old.`);
+        return;
+    }
+    // Never a total from only one appliance.
+    const parts = [["Fan", fan], ["LED", led]].map(([name, watts]) =>
+        watts === null ? `${name}: no reading in the last 60 s` : `${name} ${formatPower(watts)}`);
+    setKpi("kpiCurrentPower", "unavailable", "—", "W",
+        `Total not available. ${parts.join("; ")}.`);
+}
+
+function renderEnergyKpi(summary, unit) {
+    const measured = ENERGY_APPLIANCES.filter(name => isMeasured(summary.appliances[name]));
+    const period = describeEnergyPeriod(summary.period);
+    if (measured.length === 0) {
+        setKpi("kpiEnergy", "unavailable", "—", unit, `No Fan or LED reading in the ${period}.`);
+        return;
+    }
+    const scope = measured.length === 2
+        ? "Fan + LED"
+        : `${measured[0]} only; ${ENERGY_APPLIANCES.find(name => !measured.includes(name))} not measured`;
+    setKpi("kpiEnergy", measured.length === 2 ? "ready" : "partial",
+        formatEnergy(summary.combined, unit), unit, `${scope}, ${period}. Measured time only.`);
+}
+
+function renderCoverageKpi(summary) {
+    const lowest = summary.combined.lowest_coverage_percent;
+    if (lowest === null) {
+        setKpi("kpiCoverage", "unavailable", "—", "%", "Coverage not available for this period.");
+        return;
+    }
+    const fan = summary.appliances.Fan;
+    const led = summary.appliances.LED;
+    const each = [["Fan", fan], ["LED", led]].map(([name, item]) =>
+        `${name} ${item.coverage_percent === null ? "n/a" : formatPercent(item.coverage_percent)}`);
+    const unmeasured = Math.max(fan.unmeasured_seconds, led.unmeasured_seconds);
+    setKpi("kpiCoverage", lowest >= 100 ? "ready" : "partial", formatCoverage(lowest), "%",
+        `Lower of ${each.join(" and ")}. Unmeasured: up to ${formatDuration(unmeasured)}.`);
+}
+
+function renderSourceKpi(summary) {
+    setKpi("kpiSource", summary.source_label === null ? "unavailable" : "ready",
+        describeSource(summary.source_label), "", sourceNote(summary));
+}
+
+function comparisonFact(label, value) {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    row.append(term, detail);
+    return row;
+}
+
+function describeLatestReading(reading) {
+    if (!reading) return "None stored";
+    return `${reading.state}, ${formatPower(reading.power_w)}, ${formatAge(reading.age_seconds)} old`;
+}
+
+function buildComparison(name, appliance, unit, largestWh) {
+    const container = document.createElement("div");
+    container.className = "comparison-body";
+    const measured = isMeasured(appliance);
+
+    const energy = document.createElement("p");
+    energy.className = "comparison-energy";
+    const value = document.createElement("strong");
+    value.className = "comparison-value";
+    value.textContent = measured ? formatEnergy(appliance, unit) : "Not measured";
+    energy.appendChild(value);
+    if (measured) {
+        const unitText = document.createElement("span");
+        unitText.className = "unit";
+        unitText.textContent = unit;
+        energy.appendChild(unitText);
+    }
+
+    const track = document.createElement("div");
+    track.className = `energy-bar energy-bar--${name.toLowerCase()}`;
+    track.setAttribute("role", "img");
+    if (measured) {
+        // Same scale for both appliances: the larger energy is the full bar.
+        const share = largestWh > 0 ? appliance.energy_wh / largestWh : 0;
+        const fill = document.createElement("span");
+        fill.className = "energy-bar-fill";
+        fill.style.width = `${share > 0 ? Math.max(share * 100, 1) : 0}%`;
+        track.appendChild(fill);
+        track.setAttribute("aria-label", `${name}: ${value.textContent} ${unit}`);
+    } else {
+        track.classList.add("is-unmeasured");
+        track.setAttribute("aria-label", `${name}: not measured`);
+    }
+
+    const facts = document.createElement("dl");
+    facts.className = "facts facts--row comparison-facts";
+    facts.append(
+        comparisonFact("Current power", appliance.current_power_w === null
+            ? "No reading in the last 60 s" : formatPower(appliance.current_power_w)),
+        comparisonFact("Coverage", appliance.coverage_percent === null
+            ? "n/a" : formatPercent(appliance.coverage_percent)),
+        comparisonFact("Average while measured", appliance.average_power_w === null
+            ? "n/a" : formatPower(appliance.average_power_w)),
+        comparisonFact("Source", describeSource(appliance.source_label)),
+        comparisonFact("Latest reading", describeLatestReading(appliance.latest_reading)),
+        comparisonFact("Readings in period", formatNumber(appliance.readings_in_period, 0))
+    );
+
+    container.append(energy, track, facts);
+    return container;
+}
+
+function renderComparison(summary) {
+    const unit = summary ? energyUnit(summary) : null;
+    const largestWh = summary
+        ? Math.max(...ENERGY_APPLIANCES
+            .filter(name => isMeasured(summary.appliances[name]))
+            .map(name => summary.appliances[name].energy_wh), 0)
+        : 0;
+    [["Fan", "comparisonFan"], ["LED", "comparisonLed"]].forEach(([name, prefix]) => {
+        const placeholder = document.getElementById(`${prefix}Body`);
+        const data = document.getElementById(`${prefix}Data`);
+        if (!summary) {
+            data.replaceChildren();
+            data.hidden = true;
+            placeholder.hidden = false;
+            return;
+        }
+        data.replaceChildren(buildComparison(name, summary.appliances[name], unit, largestWh));
+        data.hidden = false;
+        placeholder.hidden = true;
+    });
+}
+
+function renderEnergySummary() {
+    const shown = energyAnalytics.summary;
+    const current = shown && shown.deviceId === energyAnalytics.selectedDeviceId ? shown : null;
+    const outdated = document.getElementById("analyticsOutdated");
+    const sections = [document.getElementById("analyticsKpis"), document.getElementById("analyticsComparison")];
+
+    if (!current) {
+        const loading = Boolean(energyAnalytics.request) && energyAnalytics.request.kind === "energy";
+        resetKpis(loading);
+        renderComparison(null);
+        outdated.hidden = true;
+        sections.forEach(section => delete section.dataset.outdated);
+        return;
+    }
+
+    const summary = current.body;
+    const unit = energyUnit(summary);
+    renderCurrentPowerKpi(summary);
+    renderEnergyKpi(summary, unit);
+    renderCoverageKpi(summary);
+    renderSourceKpi(summary);
+    renderComparison(summary);
+
+    outdated.hidden = !current.outdated;
+    outdated.textContent = current.outdated
+        ? `Out of date: the figures below were received at ${formatClock(current.receivedAt)} and could not be refreshed.`
+        : "";
+    sections.forEach(section => {
+        if (current.outdated) section.dataset.outdated = "true";
+        else delete section.dataset.outdated;
+    });
+}
+
+function rememberKpiPlaceholders() {
+    ["kpiCurrentPower", "kpiEnergy", "kpiCoverage", "kpiSource"].forEach(id => {
+        const unit = document.getElementById(`${id}Unit`);
+        KPI_PLACEHOLDERS[id] = {
+            unit: unit ? unit.textContent : "",
+            meta: document.getElementById(`${id}Meta`).textContent
+        };
+    });
+}
+
 // ---------- Loading ----------
 
 function energyViewActive() {
@@ -1239,6 +1562,7 @@ function clearLoadedEnergy() {
     energyAnalytics.loadedDeviceId = null;
     energyAnalytics.data = null;
     energyAnalytics.lastSuccessAt = null;
+    energyAnalytics.summary = null;
 }
 
 // Use the fresh list: keep the current device, else the saved one, else
@@ -1280,6 +1604,11 @@ function showEnergyFailure(message, request) {
         setAnalyticsSource(undefined);
     }
     if (request.manual) showNotification(`Refresh failed: ${message}`, "error");
+    // Figures from an earlier load stay visible, marked as out of date.
+    const summary = energyAnalytics.summary;
+    if (summary && !request.summaryReceived && summary.deviceId === energyAnalytics.selectedDeviceId) {
+        summary.outdated = true;
+    }
 }
 
 // discover: reload the device list first (first visit and Refresh).
@@ -1318,9 +1647,16 @@ async function loadEnergyAnalytics(discover, manual = false) {
 
         const deviceId = energyAnalytics.selectedDeviceId;
         setAnalyticsStatus("loading", `Loading energy data for ${deviceId}...`);
+        renderEnergySummary();
         const { data, failures } = await loadDeviceEnergy(deviceId, signal);
         if (energyAnalytics.request !== request) return;
 
+        // The figures need only the summary: show it even if another
+        // request failed (the status line names the failure).
+        if (data.summary) {
+            energyAnalytics.summary = { deviceId, body: data.summary, receivedAt: new Date(), outdated: false };
+            request.summaryReceived = true;
+        }
         if (failures.length > 0) {
             showEnergyFailure(`${note ? `${note} ` : ""}${describeEnergyFailures(failures, deviceId)}`, request);
             return;
@@ -1340,6 +1676,7 @@ async function loadEnergyAnalytics(discover, manual = false) {
             energyAnalytics.request = null;
             updateEnergyControls();
             renderLastEnergyUpdate();
+            renderEnergySummary();
         }
     }
 }
@@ -1352,6 +1689,7 @@ function onEnergyViewChange() {
             cancelEnergyRequest();
             updateEnergyControls();
             setAnalyticsStatus("idle", "Loading stopped when you left this view. It continues when you return.");
+            renderEnergySummary();
         }
         return;
     }
@@ -1372,6 +1710,7 @@ function onEnergyDeviceChange(event) {
     clearLoadedEnergy();
     renderLastEnergyUpdate();
     saveEnergyDevice(deviceId);
+    renderEnergySummary();
     loadEnergyAnalytics(false);
 }
 
@@ -1381,6 +1720,7 @@ function onEnergyRefresh() {
 }
 
 function initializeEnergyAnalytics() {
+    rememberKpiPlaceholders();
     document.getElementById("analyticsDevice").addEventListener("change", onEnergyDeviceChange);
     document.getElementById("analyticsRefresh").addEventListener("click", onEnergyRefresh);
     window.addEventListener("hashchange", onEnergyViewChange);

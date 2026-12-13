@@ -80,6 +80,24 @@ SCENARIOS = [
     "navigation_during_device_discovery",
     "failed_load_waits_for_manual_refresh",
     "overview_demo_requests_unchanged",
+    # Task 15F-E: figures and Fan/LED comparison
+    "kpis_from_real_summary",
+    "fan_and_led_energy_values",
+    "combined_energy_in_kwh",
+    "current_power_requires_both_appliances",
+    "null_current_power",
+    "stale_readings",
+    "zero_energy",
+    "missing_appliance_data",
+    "source_labels",
+    "partial_coverage",
+    "malformed_summary",
+    "failed_refresh_keeps_figures_marked_outdated",
+    "summary_shown_when_another_request_fails",
+    "device_change_while_pending",
+    "no_fabricated_zero_values",
+    "tiny_values_not_rounded_to_zero",
+    "no_horizontal_overflow",
 ]
 
 
@@ -87,28 +105,35 @@ SCENARIOS = [
 # Real backend responses (temporary database)
 # ---------------------------------------------------------------
 
-def _store_readings(db_path, device_id, name, moments):
+ON_BOTH = (("Fan", 1, 45.0), ("LED", 1, 12.0))
+
+
+def _store_readings(db_path, device_id, name, moments, appliances=ON_BOTH,
+                    source="simulated", first_sequence=0, register=True):
+    """Store readings as telemetry would: a sensor reading, its occupancy
+    result and one row per appliance given as (name, state, power_w)."""
     with connect(db_path) as conn:
-        conn.execute("INSERT INTO devices (device_id, name, device_type) "
-                     "VALUES (?, ?, 'simulator')", (device_id, name))
-        for sequence, moment in enumerate(moments):
+        if register:
+            conn.execute("INSERT INTO devices (device_id, name, device_type) "
+                         "VALUES (?, ?, 'simulator')", (device_id, name))
+        for sequence, moment in enumerate(moments, start=first_sequence):
             stamp = utc_timestamp(moment)
             reading_id = conn.execute(
                 "INSERT INTO sensor_readings (device_id, sequence, "
                 "temperature, humidity, light, co2, received_at, source) "
-                "VALUES (?, ?, 21.8, 27.0, 455.0, 450.0, ?, 'simulated')",
-                (device_id, sequence, stamp)).lastrowid
+                "VALUES (?, ?, 21.8, 27.0, 455.0, 450.0, ?, ?)",
+                (device_id, sequence, stamp, source)).lastrowid
             conn.execute(
                 "INSERT INTO occupancy_predictions (sensor_reading_id, "
                 "predicted_status, occupancy_probability, threshold, "
                 "model_name, created_at) VALUES (?, 'Unoccupied', 0.02, 0.6, "
                 "'test', ?)", (reading_id, stamp))
-            for appliance, power in (("Fan", 45.0), ("LED", 12.0)):
+            for appliance, state, power in appliances:
                 conn.execute(
                     "INSERT INTO appliance_readings (sensor_reading_id, "
                     "appliance_name, state, power_w, received_at) "
-                    "VALUES (?, ?, 1, ?, ?)",
-                    (reading_id, appliance, power, stamp))
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (reading_id, appliance, state, power, stamp))
         conn.commit()
 
 
@@ -161,6 +186,7 @@ def api_fixtures(tmp_path_factory):
             "devices": _response(http, "/api/v1/devices", {"limit": 1000}),
             "energy": {device: _energy(http, device) for device in
                        ("sim-room-01", "sim-room-02", "sim-empty-01")},
+            "summary_devices": {},
             "errors": {
                 "403": _response(_client("192.168.1.20"),
                                  "/api/v1/energy/summary",
@@ -171,6 +197,12 @@ def api_fixtures(tmp_path_factory):
                                  {"device_id": "bad id!"}, 422),
             },
         }
+        # Task 15F-E: devices for the figures and the Fan/LED comparison,
+        # added after the device list above was read.
+        for device_id, summary in _summary_devices(db_path, now, http).items():
+            fixtures["summary_devices"][device_id] = summary
+        fixtures["devices_all"] = _response(http, "/api/v1/devices", {"limit": 1000})
+
         # The Overview anomaly demo's two fixed readings (see app.js).
         fixtures["anomaly_demo"] = {}
         for appliance, power in (("Fan", 85.0), ("LED", 15.0)):
@@ -188,6 +220,62 @@ def api_fixtures(tmp_path_factory):
         fixtures["errors"]["503"] = _response(
             http, "/api/v1/energy/summary", {"device_id": "sim-room-01"}, 503)
     return fixtures
+
+
+def _summary_devices(db_path, now, http):
+    recent = [now - timedelta(seconds=2 + s) for s in range(600, -1, -30)]
+    old = [moment - timedelta(hours=3) for moment in recent]
+    # Every 60 s (the backend's maximum gap) for a little over 24 hours.
+    full_day = [now - timedelta(seconds=2 + 60 * k) for k in range(1441, -1, -1)]
+    half = len(recent) // 2
+
+    _store_readings(db_path, "sim-full-day", "Full day", full_day)
+    _store_readings(db_path, "sim-fan-only", "Fan only", recent,
+                    appliances=(("Fan", 1, 45.0),))
+    _store_readings(db_path, "sim-led-off", "LED off", recent,
+                    appliances=(("Fan", 1, 45.0), ("LED", 0, 0.0)))
+    _store_readings(db_path, "sim-led-stale", "LED stale", old)
+    _store_readings(db_path, "sim-led-stale", None, recent, register=False,
+                    appliances=(("Fan", 1, 45.0),), first_sequence=len(old))
+    _store_readings(db_path, "sim-esp32-01", "ESP32 room", recent, source="esp32")
+    _store_readings(db_path, "sim-mixed-01", "Mixed room", recent[:half])
+    _store_readings(db_path, "sim-mixed-01", None, recent[half:], register=False,
+                    source="esp32", first_sequence=half)
+
+    # Two readings 1 s apart at 0.1 W: energy and coverage far below the
+    # displayed precision, but not zero.
+    _store_readings(db_path, "sim-tiny-01", "Tiny load",
+                    [now - timedelta(seconds=3), now - timedelta(seconds=2)],
+                    appliances=(("Fan", 1, 0.1), ("LED", 1, 0.1)))
+
+    devices = ["sim-full-day", "sim-fan-only", "sim-led-off", "sim-led-stale",
+               "sim-esp32-01", "sim-mixed-01", "sim-tiny-01"]
+    return {device: _energy(http, device) for device in devices}
+
+
+def test_summary_fixtures_cover_the_cases(api_fixtures):
+    """The real responses behind the Task 15F-E browser scenarios."""
+    summary = {device: energy["summary"]["body"]
+               for device, energy in api_fixtures["summary_devices"].items()}
+    full = summary["sim-full-day"]
+    assert full["combined"]["energy_wh"] >= 1000        # shown in kWh
+    assert full["combined"]["lowest_coverage_percent"] > 99
+    fan_only = summary["sim-fan-only"]["appliances"]
+    assert fan_only["LED"]["measured_seconds"] == 0       # not measured
+    assert fan_only["LED"]["energy_wh"] == 0              # API's 0 means no data here
+    assert fan_only["LED"]["current_power_w"] is None
+    led_off = summary["sim-led-off"]["appliances"]["LED"]
+    assert led_off["measured_seconds"] > 0 and led_off["energy_wh"] == 0
+    assert led_off["current_power_w"] == 0
+    stale = summary["sim-led-stale"]["appliances"]
+    assert stale["Fan"]["current_power_w"] == 45 and stale["LED"]["current_power_w"] is None
+    tiny = summary["sim-tiny-01"]
+    assert 0 < tiny["combined"]["energy_wh"] < 0.05
+    assert 0 < tiny["combined"]["lowest_coverage_percent"] < 0.05
+    assert summary["sim-esp32-01"]["source_label"] == "esp32"
+    assert summary["sim-mixed-01"]["source_label"] == "mixed"
+    room_2 = api_fixtures["energy"]["sim-room-02"]["summary"]["body"]["appliances"]
+    assert room_2["Fan"]["current_power_w"] is None and room_2["LED"]["current_power_w"] is None
 
 
 def test_fixtures_are_real_backend_responses(api_fixtures):

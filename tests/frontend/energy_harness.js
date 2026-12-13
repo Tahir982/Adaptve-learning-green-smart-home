@@ -15,6 +15,7 @@ const ROOM_2 = "sim-room-02";      // readings 3 hours old; name contains HTML
 const EMPTY = "sim-empty-01";      // registered, no readings
 const ENERGY_PATHS = ["/api/v1/energy/summary", "/api/v1/energy/history", "/api/v1/energy/recommendations"];
 const DASH = "\u2014";
+const KPI_IDS = ["kpiCurrentPower", "kpiEnergy", "kpiCoverage", "kpiSource"];
 
 let FX = null;
 const harness = window.__harness = { backend: null, errors: [] };
@@ -43,7 +44,8 @@ class FakeBackend {
         for (const path of ENERGY_PATHS) {
             const name = path.split("/").pop();
             this.route(path, call => {
-                const device = FX.energy[call.params.device_id];
+                const id = call.params.device_id;
+                const device = FX.energy[id] || FX.summary_devices[id];
                 return device ? ok(device[name].body) : FX.errors["404"];
             });
         }
@@ -139,6 +141,7 @@ async function openApp(hash = "", options = {}) {
     localStorage.clear();
     if (options.saved !== undefined) localStorage.setItem(STORAGE_KEY, options.saved);
     frame = document.createElement("iframe");
+    if (options.width) frame.style.width = `${options.width}px`;
     const loaded = new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
     frame.src = APP_URL + hash;
     document.getElementById("frames").appendChild(frame);
@@ -187,8 +190,35 @@ function ui(win) {
         refreshDisabled: refresh.disabled,
         refreshBusy: refresh.getAttribute("aria-busy") === "true",
         period: [...doc.getElementById("analyticsPeriod").options].map(option => option.value),
-        kpis: ["kpiCurrentPowerValue", "kpiTodayValue", "kpiPeriodValue", "kpiCoverageValue"]
-            .map(id => doc.getElementById(id).textContent),
+        kpis: KPI_IDS.map(id => doc.getElementById(`${id}Value`).textContent),
+        kpi: Object.fromEntries(KPI_IDS.map(id => {
+            const unit = doc.getElementById(`${id}Unit`);
+            return [id, {
+                state: doc.getElementById(id).dataset.state,
+                value: doc.getElementById(`${id}Value`).textContent,
+                unit: unit && !unit.hidden ? unit.textContent : "",
+                meta: doc.getElementById(`${id}Meta`).textContent
+            }];
+        })),
+        comparison: Object.fromEntries([["Fan", "comparisonFan"], ["LED", "comparisonLed"]].map(([name, prefix]) => {
+            const data = doc.getElementById(`${prefix}Data`);
+            const bar = data.querySelector(".energy-bar");
+            const fill = data.querySelector(".energy-bar-fill");
+            const facts = {};
+            data.querySelectorAll(".comparison-facts > div").forEach(row => {
+                facts[row.querySelector("dt").textContent] = row.querySelector("dd").textContent;
+            });
+            return [name, {
+                shown: !data.hidden,
+                placeholder: !doc.getElementById(`${prefix}Body`).hidden,
+                value: data.querySelector(".comparison-value") ? data.querySelector(".comparison-value").textContent : null,
+                unit: data.querySelector(".comparison-energy .unit") ? data.querySelector(".comparison-energy .unit").textContent : null,
+                bar: bar ? { unmeasured: bar.classList.contains("is-unmeasured"), width: fill ? fill.style.width : null } : null,
+                facts
+            }];
+        })),
+        outdated: doc.getElementById("analyticsOutdated").hidden ? null : doc.getElementById("analyticsOutdated").textContent,
+        outdatedSections: ["analyticsKpis", "analyticsComparison"].map(id => doc.getElementById(id).dataset.outdated || null),
         toasts: [...doc.querySelectorAll(".toast")].map(toast => toast.textContent.trim())
     };
 }
@@ -394,11 +424,11 @@ SCENARIOS.energy_requests_success = async t => {
     t.eq(state.state, "ready", "ready state");
     t.has(state.message, "Energy data received for sim-room-01.", "status message");
     t.has(state.message, "Newest stored reading:", "newest reading from the response");
-    t.has(state.message, "Energy figures are not displayed in this version.", "figures not shown");
+    t.ok(!state.message.includes("not displayed"), "no 'not displayed' note any more");
     t.eq(state.source, "Source: simulated", "source label from the summary");
     t.ok(/^Last successful update: \d\d:\d\d:\d\d \(time this page received the data\)$/.test(state.lastUpdate || ""),
         `last update labelled: ${state.lastUpdate}`);
-    expectPlaceholders(t, state, "after loading");
+    t.eq(state.kpi.kpiCurrentPower.value, "57.0", "figures filled from the summary");
     t.eq(state.period, ["24h"], "only the 24-hour period");
     const data = appState(win, "energyAnalytics.data");
     t.eq(Object.keys(data), ["summary", "history", "recommendations"], "all three responses kept in memory");
@@ -412,7 +442,7 @@ SCENARIOS.device_without_readings = async t => {
     t.eq(state.state, "empty", "empty state");
     t.eq(state.message, "No Fan or LED readings are stored for sim-empty-01 in the last 24 hours.", "message");
     t.eq(state.source, "Source: no readings", "source");
-    expectPlaceholders(t, state, "no readings");
+    t.eq([state.kpi.kpiCurrentPower.value, state.kpi.kpiEnergy.value], [DASH, DASH], "no invented power or energy");
 };
 
 SCENARIOS.device_with_stale_telemetry = async t => {
@@ -434,7 +464,12 @@ async function failOne(t, path, spec, expected) {
     t.eq(state.source, "Source: not loaded", "no source claimed");
     t.ok(!state.refreshDisabled, "Refresh available");
     t.eq(appState(win, "energyAnalytics.data"), null, "no partial data kept");
-    expectPlaceholders(t, state, "after a failure");
+    if (path === "/api/v1/energy/summary") {
+        expectPlaceholders(t, state, "after a summary failure");
+    } else {
+        // Task 15F-E: the figures need only the summary.
+        t.ok(state.kpis.every(value => value !== DASH), "figures from the valid summary still shown");
+    }
 }
 
 SCENARIOS.summary_request_fails = t => failOne(t, "/api/v1/energy/summary",
@@ -718,6 +753,262 @@ function checkDemoPosts(t, win, posts) {
     t.eq(doc.getElementById("applianceCard").dataset.state, "success", "anomaly card shows the real result");
     t.eq(doc.getElementById("occupancyCard").dataset.state, "error", "failed demo shows its usual error");
 }
+
+// ---------- Task 15F-E: figures and Fan/LED comparison ----------
+
+const summaryOf = id => (FX.energy[id] || FX.summary_devices[id]).summary.body;
+const wh1 = value => value.toFixed(1);
+const kwh3 = value => value.toFixed(3);
+const pct1 = value => value.toFixed(1);
+
+async function openDevice(id, options = {}) {
+    harness.backend.route("/api/v1/devices", () => ok(FX.devices_all.body));
+    return openApp("#energy", { saved: id, ...options });
+}
+
+function barWidth(part, largest) {
+    const share = largest > 0 ? part / largest : 0;
+    return `${share > 0 ? Math.max(share * 100, 1) : 0}%`;
+}
+
+SCENARIOS.kpis_from_real_summary = async t => {
+    const win = await openDevice(ROOM_1);
+    const summary = summaryOf(ROOM_1);
+    const { kpi } = ui(win);
+    t.eq(kpi.kpiCurrentPower.state, "ready", "current power available");
+    t.eq([kpi.kpiCurrentPower.value, kpi.kpiCurrentPower.unit], ["57.0", "W"], "Fan 45 W + LED 12 W");
+    t.has(kpi.kpiCurrentPower.meta, "Fan 45.0 W + LED 12.0 W, readings at most 60 s old.", "power breakdown");
+    t.eq([kpi.kpiEnergy.value, kpi.kpiEnergy.unit], [wh1(summary.combined.energy_wh), "Wh"], "combined energy from the API");
+    t.has(kpi.kpiEnergy.meta, "Fan + LED, rolling 24 hours to ", "labelled as a rolling 24-hour period");
+    t.ok(!/today/i.test(JSON.stringify(kpi)), "never called today");
+    t.eq(kpi.kpiCoverage.value, pct1(summary.combined.lowest_coverage_percent), "lowest coverage from the API");
+    t.eq(kpi.kpiSource.value, "Simulated", "source");
+    t.eq(kpi.kpiSource.meta, "Simulated readings, not hardware measurements.", "simulated data identified");
+};
+
+SCENARIOS.fan_and_led_energy_values = async t => {
+    const win = await openDevice(ROOM_1);
+    const { Fan, LED } = summaryOf(ROOM_1).appliances;
+    const { comparison } = ui(win);
+    t.ok(comparison.Fan.shown && comparison.LED.shown, "comparison shown");
+    t.ok(!comparison.Fan.placeholder && !comparison.LED.placeholder, "placeholders hidden");
+    t.eq([comparison.Fan.value, comparison.Fan.unit], [wh1(Fan.energy_wh), "Wh"], "Fan energy");
+    t.eq([comparison.LED.value, comparison.LED.unit], [wh1(LED.energy_wh), "Wh"], "LED energy");
+    const largest = Math.max(Fan.energy_wh, LED.energy_wh);
+    const close = (actual, expected, label) => t.ok(
+        Math.abs(parseFloat(actual) - parseFloat(expected)) < 0.01, `${label}: ${actual} vs ${expected}`);
+    close(comparison.Fan.bar.width, barWidth(Fan.energy_wh, largest), "Fan bar on the shared scale");
+    close(comparison.LED.bar.width, barWidth(LED.energy_wh, largest), "LED bar on the shared scale");
+    t.ok(parseFloat(comparison.LED.bar.width) < parseFloat(comparison.Fan.bar.width), "LED bar shorter than Fan");
+    t.eq(comparison.Fan.facts["Current power"], "45.0 W", "Fan current power");
+    t.eq(comparison.LED.facts["Current power"], "12.0 W", "LED current power");
+    t.eq(comparison.Fan.facts.Coverage, `${pct1(Fan.coverage_percent)} %`, "Fan coverage");
+    t.eq(comparison.Fan.facts["Average while measured"], `${Fan.average_power_w.toFixed(1)} W`, "Fan average power");
+    t.eq(comparison.LED.facts.Source, "Simulated", "LED source");
+    t.eq(comparison.Fan.facts["Readings in period"], String(Fan.readings_in_period), "reading count");
+    t.has(comparison.Fan.facts["Latest reading"], "ON, 45.0 W, ", "latest reading");
+};
+
+SCENARIOS.combined_energy_in_kwh = async t => {
+    const win = await openDevice("sim-full-day");
+    const summary = summaryOf("sim-full-day");
+    const { kpi, comparison } = ui(win);
+    t.eq([kpi.kpiEnergy.value, kpi.kpiEnergy.unit], [kwh3(summary.combined.energy_kwh), "kWh"], "combined energy_kwh");
+    t.eq([comparison.Fan.value, comparison.Fan.unit], [kwh3(summary.appliances.Fan.energy_kwh), "kWh"], "Fan in the same unit");
+    t.eq([comparison.LED.value, comparison.LED.unit], [kwh3(summary.appliances.LED.energy_kwh), "kWh"], "LED in the same unit");
+    t.eq(kpi.kpiEnergy.state, "ready", "both appliances measured");
+    const lowest = summary.combined.lowest_coverage_percent;
+    t.ok(lowest < 100 && lowest > 99.95, `coverage just below 100 (${lowest})`);
+    t.eq(kpi.kpiCoverage.value, "> 99.9", "not rounded up to 100");
+    t.eq(kpi.kpiCoverage.state, "partial", "still partial");
+};
+
+SCENARIOS.current_power_requires_both_appliances = async t => {
+    const win = await openDevice("sim-led-stale");
+    const { kpi, comparison } = ui(win);
+    t.eq(kpi.kpiCurrentPower.value, DASH, "no total from one appliance");
+    t.eq(kpi.kpiCurrentPower.state, "unavailable", "marked unavailable");
+    t.eq(kpi.kpiCurrentPower.meta, "Total not available. Fan 45.0 W; LED: no reading in the last 60 s.", "Fan value kept");
+    t.eq(comparison.Fan.facts["Current power"], "45.0 W", "Fan current power kept");
+    t.eq(comparison.LED.facts["Current power"], "No reading in the last 60 s", "LED shown as unavailable");
+};
+
+SCENARIOS.null_current_power = async t => {
+    const win = await openDevice(ROOM_2);
+    const { kpi, comparison } = ui(win);
+    t.eq(kpi.kpiCurrentPower.value, DASH, "no current power");
+    t.eq(kpi.kpiCurrentPower.meta,
+        "Total not available. Fan: no reading in the last 60 s; LED: no reading in the last 60 s.", "explained");
+    t.ok(!JSON.stringify(comparison).includes("0.0 W"), "null never shown as 0 W");
+    t.eq(kpi.kpiEnergy.value, wh1(summaryOf(ROOM_2).combined.energy_wh), "energy still shown");
+};
+
+SCENARIOS.stale_readings = async t => {
+    const win = await openDevice(ROOM_2);
+    const state = ui(win);
+    t.eq(state.state, "stale", "status marks stale telemetry");
+    t.has(state.comparison.Fan.facts["Latest reading"], "3 h old", "latest reading age from the API");
+    t.eq(state.outdated, null, "values are current, only the telemetry is old");
+};
+
+SCENARIOS.zero_energy = async t => {
+    const win = await openDevice("sim-led-off");
+    const { Fan, LED } = summaryOf("sim-led-off").appliances;
+    const { kpi, comparison } = ui(win);
+    t.eq([comparison.LED.value, comparison.LED.unit], ["0.0", "Wh"], "a measured zero is shown as zero");
+    t.eq(comparison.LED.bar, { unmeasured: false, width: "0%" }, "empty bar, not 'not measured'");
+    t.eq(comparison.Fan.bar.width, "100%", "Fan is the full bar");
+    t.eq(comparison.LED.facts["Current power"], "0.0 W", "LED off: 0 W from the API");
+    t.has(comparison.LED.facts["Latest reading"], "OFF, 0.0 W", "latest reading OFF");
+    t.eq(kpi.kpiCurrentPower.value, "45.0", "total with a 0 W LED");
+    t.eq(kpi.kpiEnergy.value, wh1(Fan.energy_wh + LED.energy_wh), "total equals Fan");
+};
+
+SCENARIOS.missing_appliance_data = async t => {
+    const win = await openDevice("sim-fan-only");
+    const { kpi, comparison } = ui(win);
+    t.eq(comparison.LED.value, "Not measured", "LED not shown as 0");
+    t.eq(comparison.LED.unit, null, "no unit for a missing value");
+    t.eq(comparison.LED.bar, { unmeasured: true, width: null }, "hatched bar, no fill");
+    t.eq(comparison.LED.facts["Latest reading"], "None stored", "no latest reading");
+    t.eq(comparison.LED.facts["Average while measured"], "n/a", "no average");
+    t.eq(kpi.kpiEnergy.state, "partial", "total marked partial");
+    t.has(kpi.kpiEnergy.meta, "Fan only; LED not measured", "total explains what it covers");
+    t.eq(kpi.kpiCoverage.value, "0.0", "lowest coverage is the LED's real 0 %");
+    t.eq(kpi.kpiCurrentPower.value, DASH, "no total current power");
+};
+
+SCENARIOS.source_labels = async t => {
+    let win = await openDevice("sim-esp32-01");
+    let state = ui(win);
+    t.eq(state.kpi.kpiSource.value, "ESP32", "ESP32 source");
+    t.eq(state.kpi.kpiSource.meta, "Readings reported by an ESP32 device.", "no connection claim");
+    t.eq(state.source, "Source: ESP32", "status chip");
+    t.ok(!/connected|live|online/i.test(JSON.stringify(state.kpi) + JSON.stringify(state.comparison) + state.message),
+        "never says connected or live");
+    harness.backend = new FakeBackend();
+    win = await openDevice("sim-mixed-01");
+    state = ui(win);
+    t.eq(state.kpi.kpiSource.value, "Mixed", "mixed source");
+    t.eq(state.kpi.kpiSource.meta, "Readings from more than one source: esp32, simulated.", "sources listed");
+    t.eq(state.comparison.Fan.facts.Source, "Mixed", "appliance source label");
+};
+
+SCENARIOS.partial_coverage = async t => {
+    const win = await openDevice(ROOM_1);
+    const summary = summaryOf(ROOM_1);
+    const { kpi } = ui(win);
+    t.eq(kpi.kpiCoverage.state, "partial", "below 100 %");
+    const unmeasured = Math.max(summary.appliances.Fan.unmeasured_seconds, summary.appliances.LED.unmeasured_seconds);
+    t.ok(unmeasured > 23 * 3600, "most of the day unmeasured");
+    t.has(kpi.kpiCoverage.meta, "Unmeasured: up to 23 h", "unmeasured time shown");
+    t.has(kpi.kpiEnergy.meta, "Measured time only.", "energy says it covers measured time only");
+};
+
+SCENARIOS.malformed_summary = async t => {
+    const variants = {
+        "coverage above 100": body => { body.appliances.Fan.coverage_percent = 150; },
+        "negative energy": body => { body.appliances.LED.energy_wh = -1; },
+        "measured time missing": body => { delete body.appliances.Fan.measured_seconds; },
+        "current power as text": body => { body.appliances.Fan.current_power_w = "45"; },
+        "unknown source": body => { body.appliances.Fan.sources = ["solar"]; }
+    };
+    for (const [label, change] of Object.entries(variants)) {
+        const body = clone(summaryOf(ROOM_1));
+        change(body);
+        harness.backend = new FakeBackend().route("/api/v1/energy/summary", ok(body));
+        const win = await openApp("#energy", { saved: ROOM_1 });
+        const state = ui(win);
+        t.has(state.message, "energy summary (unexpected format)", `${label}: rejected`);
+        t.eq(state.kpis, [DASH, DASH, DASH, DASH], `${label}: no figures`);
+        t.ok(!state.comparison.Fan.shown && state.comparison.Fan.placeholder, `${label}: comparison placeholder`);
+    }
+};
+
+SCENARIOS.failed_refresh_keeps_figures_marked_outdated = async t => {
+    const win = await openDevice(ROOM_1);
+    const before = ui(win);
+    harness.backend.route("/api/v1/energy/summary", () => FX.errors["503"]);
+    await clickRefresh(win);
+    const after = ui(win);
+    t.eq(after.kpis, before.kpis, "earlier figures kept, not replaced");
+    t.eq(after.comparison.Fan.value, before.comparison.Fan.value, "earlier comparison kept");
+    t.has(after.outdated || "", "Out of date: the figures below were received at", "marked out of date");
+    t.eq(after.outdatedSections, ["true", "true"], "figures dimmed");
+    t.eq(after.state, "stale", "status stale");
+    harness.backend.route("/api/v1/energy/summary", call => ok(FX.energy[call.params.device_id].summary.body));
+    await clickRefresh(win);
+    const recovered = ui(win);
+    t.eq(recovered.outdated, null, "out-of-date note removed after a successful refresh");
+    t.eq(recovered.outdatedSections, [null, null], "no longer dimmed");
+};
+
+SCENARIOS.summary_shown_when_another_request_fails = async t => {
+    harness.backend.route("/api/v1/energy/history", () => FX.errors["503"]);
+    const win = await openDevice(ROOM_1);
+    const state = ui(win);
+    t.eq(state.state, "error", "failure reported");
+    t.has(state.message, "energy history (database unavailable, HTTP 503)", "names the failed request");
+    t.eq(state.kpi.kpiCurrentPower.value, "57.0", "figures from the summary still shown");
+    t.eq(state.outdated, null, "figures are current");
+};
+
+SCENARIOS.device_change_while_pending = async t => {
+    harness.backend.holding = true;
+    const win = await openDevice(ROOM_1);
+    await harness.backend.release(call => call.path === "/api/v1/devices");
+    await chooseDevice(win, "sim-full-day");
+    let state = ui(win);
+    t.eq(state.kpis, [DASH, DASH, DASH, DASH], "no values while the new device loads");
+    t.eq(state.kpi.kpiEnergy.meta, "Loading...", "loading shown");
+    t.ok(!state.comparison.Fan.shown, "no comparison while loading");
+    await harness.backend.release(call => call.params.device_id === "sim-full-day");
+    await harness.backend.release(); // late answers for the first device
+    state = ui(win);
+    t.eq(state.kpi.kpiEnergy.unit, "kWh", "figures from the latest selection");
+    t.eq(state.kpi.kpiEnergy.value, kwh3(summaryOf("sim-full-day").combined.energy_kwh), "late answers ignored");
+    harness.backend.holding = false;
+    await chooseDevice(win, ROOM_1);
+    state = ui(win);
+    t.eq(state.kpi.kpiCurrentPower.value, "57.0", "switching back loads that device's figures");
+};
+
+SCENARIOS.no_fabricated_zero_values = async t => {
+    const win = await openDevice(EMPTY);
+    const { kpi, comparison } = ui(win);
+    t.eq([kpi.kpiCurrentPower.value, kpi.kpiEnergy.value], [DASH, DASH], "no power or energy invented");
+    t.eq(kpi.kpiEnergy.meta.startsWith("No Fan or LED reading in the rolling 24 hours"), true, "explained");
+    t.eq([comparison.Fan.value, comparison.LED.value], ["Not measured", "Not measured"], "not shown as 0 Wh");
+    t.eq(kpi.kpiSource.value, "No readings", "no source claimed");
+    t.ok(!JSON.stringify(comparison).includes("0.0 Wh") && !JSON.stringify(comparison).includes("0.0 W\""),
+        "no zero energy or power");
+};
+
+SCENARIOS.tiny_values_not_rounded_to_zero = async t => {
+    const win = await openDevice("sim-tiny-01");
+    const { kpi, comparison } = ui(win);
+    t.eq(kpi.kpiEnergy.value, "< 0.1", "tiny total not shown as 0.0");
+    t.eq(kpi.kpiCoverage.value, "< 0.1", "tiny coverage not shown as 0.0");
+    t.eq([comparison.Fan.value, comparison.LED.value], ["< 0.1", "< 0.1"], "tiny appliance energy");
+    t.eq(comparison.Fan.bar.width, "100%", "equal tiny values share the full bar");
+};
+
+SCENARIOS.no_horizontal_overflow = async t => {
+    for (const width of [1440, 768, 375]) {
+        harness.backend = new FakeBackend();
+        const win = await openDevice("sim-led-stale", { width });
+        const doc = win.document;
+        t.eq(win.innerWidth, width, `${width}px: viewport width`);
+        t.ok(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${width}px: page does not scroll sideways`);
+        const parts = doc.querySelectorAll(".kpi, .comparison, .comparison-facts dd, .analytics-status, .analytics-toolbar, .energy-bar");
+        t.ok(parts.length > 10, `${width}px: parts found`);
+        parts.forEach(part => {
+            const box = part.getBoundingClientRect();
+            t.ok(box.right <= doc.documentElement.clientWidth + 0.5 && part.scrollWidth <= part.clientWidth + 1,
+                `${width}px: ${part.className || part.tagName} fits (${Math.round(box.right)})`);
+        });
+    }
+};
 
 // ---------- Runner ----------
 

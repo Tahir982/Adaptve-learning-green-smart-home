@@ -1627,6 +1627,87 @@ button {
     line-height: 1.45;
 }
 
+.kpi[data-state="unavailable"] .kpi-value,
+.kpi[data-state="loading"] .kpi-value {
+    color: var(--subtle);
+}
+
+.kpi[data-state="partial"] .kpi-meta {
+    color: var(--amber);
+}
+
+.analytics-outdated {
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+[data-outdated="true"] .kpi-value,
+[data-outdated="true"] .comparison-body {
+    opacity: 0.55;
+}
+
+.comparison-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.comparison-energy {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.comparison-value {
+    color: var(--text);
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.3px;
+    font-variant-numeric: tabular-nums;
+}
+
+.comparison-energy .unit {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.energy-bar {
+    height: 10px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--border);
+}
+
+.energy-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+}
+
+.energy-bar--fan .energy-bar-fill {
+    background: var(--blue);
+}
+
+.energy-bar--led .energy-bar-fill {
+    background: var(--amber);
+}
+
+.energy-bar.is-unmeasured {
+    background: repeating-linear-gradient(135deg, var(--border) 0 6px, transparent 6px 12px);
+}
+
+.comparison-facts dd {
+    font-size: 13.5px;
+}
+
 .comparison-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

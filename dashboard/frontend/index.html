@@ -431,38 +431,40 @@
                         </span>
                     </div>
 
+                    <p class="analytics-outdated" id="analyticsOutdated" hidden></p>
+
                     <section class="kpi-grid" id="analyticsKpis" aria-label="Key energy figures">
                         <article class="card kpi" id="kpiCurrentPower" data-state="empty">
                             <div class="kpi-head">
                                 <span class="kpi-label">Current power</span>
                                 <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-bolt"/></svg></span>
                             </div>
-                            <p class="kpi-value"><span id="kpiCurrentPowerValue">&mdash;</span><span class="unit">W</span></p>
-                            <p class="kpi-meta" id="kpiCurrentPowerMeta">Fan + LED, from the latest reading.</p>
+                            <p class="kpi-value"><span id="kpiCurrentPowerValue">&mdash;</span><span class="unit" id="kpiCurrentPowerUnit">W</span></p>
+                            <p class="kpi-meta" id="kpiCurrentPowerMeta">Fan + LED, from readings at most 60 s old.</p>
                         </article>
-                        <article class="card kpi" id="kpiToday" data-state="empty">
+                        <article class="card kpi" id="kpiEnergy" data-state="empty">
                             <div class="kpi-head">
-                                <span class="kpi-label">Today's energy</span>
-                                <span class="kpi-icon kpi-icon--teal"><svg class="icon"><use href="#i-calendar"/></svg></span>
-                            </div>
-                            <p class="kpi-value"><span id="kpiTodayValue">&mdash;</span><span class="unit">kWh</span></p>
-                            <p class="kpi-meta" id="kpiTodayMeta">Since midnight, Asia/Karachi.</p>
-                        </article>
-                        <article class="card kpi" id="kpiPeriod" data-state="empty">
-                            <div class="kpi-head">
-                                <span class="kpi-label">Period energy</span>
+                                <span class="kpi-label">Energy, last 24 hours</span>
                                 <span class="kpi-icon kpi-icon--blue"><svg class="icon"><use href="#i-chart"/></svg></span>
                             </div>
-                            <p class="kpi-value"><span id="kpiPeriodValue">&mdash;</span><span class="unit">kWh</span></p>
-                            <p class="kpi-meta" id="kpiPeriodMeta">Fan + LED over the selected period.</p>
+                            <p class="kpi-value"><span id="kpiEnergyValue">&mdash;</span><span class="unit" id="kpiEnergyUnit">Wh</span></p>
+                            <p class="kpi-meta" id="kpiEnergyMeta">Fan + LED over a rolling 24-hour period.</p>
                         </article>
                         <article class="card kpi" id="kpiCoverage" data-state="empty">
                             <div class="kpi-head">
                                 <span class="kpi-label">Data coverage</span>
+                                <span class="kpi-icon kpi-icon--teal"><svg class="icon"><use href="#i-clock"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="kpiCoverageValue">&mdash;</span><span class="unit" id="kpiCoverageUnit">%</span></p>
+                            <p class="kpi-meta" id="kpiCoverageMeta">Share of the period covered by readings.</p>
+                        </article>
+                        <article class="card kpi" id="kpiSource" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Data source</span>
                                 <span class="kpi-icon kpi-icon--slate"><svg class="icon"><use href="#i-database"/></svg></span>
                             </div>
-                            <p class="kpi-value"><span id="kpiCoverageValue">&mdash;</span><span class="unit">%</span></p>
-                            <p class="kpi-meta" id="kpiCoverageMeta">Share of the period covered by readings.</p>
+                            <p class="kpi-value"><span id="kpiSourceValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="kpiSourceMeta">Where the stored readings came from.</p>
                         </article>
                     </section>
 
@@ -471,7 +473,7 @@
                             <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-plug"/></svg></span>
                             <div>
                                 <h3 id="analyticsComparisonTitle">Fan and LED comparison</h3>
-                                <p>Energy, power and coverage per appliance</p>
+                                <p>Energy over the last 24 hours, power and coverage per appliance</p>
                             </div>
                         </header>
                         <div class="comparison-grid">
@@ -481,6 +483,7 @@
                                     <h4 id="comparisonFanTitle">Electric Fan</h4>
                                 </div>
                                 <p class="empty-text" id="comparisonFanBody">Data will appear when a device is selected and telemetry is available.</p>
+                                <div class="comparison-data" id="comparisonFanData" hidden></div>
                             </article>
                             <article class="comparison" id="comparisonLed" aria-labelledby="comparisonLedTitle">
                                 <div class="comparison-head">
@@ -488,6 +491,7 @@
                                     <h4 id="comparisonLedTitle">LED Light</h4>
                                 </div>
                                 <p class="empty-text" id="comparisonLedBody">Data will appear when a device is selected and telemetry is available.</p>
+                                <div class="comparison-data" id="comparisonLedData" hidden></div>
                             </article>
                         </div>
                     </section>
