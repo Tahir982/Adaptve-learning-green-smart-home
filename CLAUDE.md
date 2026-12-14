@@ -1,5 +1,0 @@
-- Add backend settings in `backend/config.py`, not as hard-coded values elsewhere.
-- Keep model file locations and thresholds in `backend/services/*.py`, not in `backend/config.py`.
-- Keep scikit-learn at `1.9.1` so the saved `.pkl` model files load correctly.
-- Treat files under `ai_models/**/data/` and `ai_models/**/models/` as binary; do not change their line endings.
-- Tests must not touch `data/smart_home.db`; `tests/conftest.py` redirects the database to a temporary folder.
