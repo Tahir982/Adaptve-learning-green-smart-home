@@ -287,7 +287,7 @@ def test_fixtures_cover_the_cases(api_fixtures):
 def appliances_js():
     source = (FRONTEND / "js" / "app.js").read_text(encoding="utf-8")
     start = source.index("// 12. APPLIANCES")
-    return source[start:source.index("// 13. INITIALIZE APPLICATION", start)]
+    return source[start:source.index("// 13. ANOMALY ALERTS", start)]  # Updated in Task 15F-J
 
 
 def test_only_read_only_endpoints(appliances_js):

@@ -340,9 +340,11 @@ SCENARIOS.ap_navigation_link_enabled = async t => {
     t.ok(link && link.tagName === "A" && link.getAttribute("href") === "#appliances", "Appliances is a link");
     t.ok(link && !link.classList.contains("is-unavailable") && !link.hasAttribute("aria-disabled"), "enabled");
     t.ok(link && !link.querySelector(".nav-badge"), "no In development badge");
-    const alerts = doc.querySelector('.nav-item[data-module="Anomaly Alerts"]');
-    t.ok(alerts && alerts.classList.contains("is-unavailable") && alerts.getAttribute("aria-disabled") === "true",
-        "Anomaly Alerts still unavailable");
+    // Updated in Task 15F-J: Anomaly Alerts is now enabled too.
+    const alerts = doc.querySelector('.nav-item[data-view="alerts"]');
+    t.ok(alerts && alerts.tagName === "A" && !alerts.classList.contains("is-unavailable"),
+        "Anomaly Alerts is a link");
+    t.eq(doc.querySelectorAll(".nav-item.is-unavailable").length, 0, "no module left unavailable");
     link.click();
     await settle();
     t.eq(ui(win).view, "appliances", "the link shows the view");

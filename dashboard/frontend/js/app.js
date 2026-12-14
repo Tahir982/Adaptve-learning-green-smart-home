@@ -125,13 +125,14 @@ async function checkApiHealth() {
 // 3. NAVIGATION
 
 // Views selected by the URL hash: #overview (default), #energy,
-// #occupancy (Task 15F-H) and #appliances (Task 15F-I). Navigation only
-// shows and hides views; it sends no request.
+// #occupancy (Task 15F-H), #appliances (Task 15F-I) and #alerts (Task 15F-J).
+// Navigation only shows and hides views; it sends no request.
 const VIEWS = {
     overview: { title: "Overview", viewId: "overviewView" },
     energy: { title: "Energy Analytics", viewId: "analyticsView" },
     occupancy: { title: "Occupancy", viewId: "occupancyView" },
-    appliances: { title: "Appliances", viewId: "appliancesView" }
+    appliances: { title: "Appliances", viewId: "appliancesView" },
+    alerts: { title: "Anomaly Alerts", viewId: "alertsView" }
 };
 const DEFAULT_VIEW = "overview";
 const DOCUMENT_TITLE = document.title;
@@ -1521,11 +1522,13 @@ function renderDeviceOptions() {
 //
 // The dashboard has one Device field (#analyticsDevice) and one selected
 // device (energyAnalytics.selectedDeviceId, saved as in Task 15F-D). The
-// Energy Analytics, Occupancy and Appliances (Task 15F-I) views all use
+// Energy Analytics, Occupancy, Appliances (Task 15F-I) and Anomaly Alerts
+// (Task 15F-J) views all use
 // it: the field is moved into the toolbar of whichever of them is shown,
 // so there is never a second selector to keep in step.
 const DEVICE_FIELD_TOOLBARS = {
-    energy: "analyticsToolbar", occupancy: "occupancyToolbar", appliances: "appliancesToolbar"
+    energy: "analyticsToolbar", occupancy: "occupancyToolbar", appliances: "appliancesToolbar",
+    alerts: "alertsToolbar"
 };
 
 function placeDeviceField(viewName) {
@@ -1538,7 +1541,7 @@ function placeDeviceField(viewName) {
 // is no device to choose. Only the shown view can have a request: each
 // view cancels its own requests when it is left.
 function updateDeviceSelect() {
-    const discovering = [energyAnalytics.request, occupancyModule.request, applianceModule.request]
+    const discovering = [energyAnalytics.request, occupancyModule.request, applianceModule.request, alertsModule.request]
         .some(request => Boolean(request) && request.kind === "devices");
     document.getElementById("analyticsDevice").disabled =
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
@@ -1552,6 +1555,7 @@ function selectDevice(deviceId) {
     clearLoadedEnergy();
     clearLoadedOccupancy();
     clearLoadedAppliances();
+    clearLoadedAlerts();
     energyAnalytics.needsRefresh = false;
     occupancyModule.needsRefresh = false;
     applianceModule.needsRefresh = false;
@@ -2790,6 +2794,7 @@ function applyDeviceList(list) {
         clearLoadedEnergy();
         clearLoadedOccupancy();
         clearLoadedAppliances();
+        clearLoadedAlerts();
     }
     energyAnalytics.devices = list.devices;
     energyAnalytics.selectedDeviceId = selected;
@@ -3046,6 +3051,7 @@ function onEnergyDeviceChange(event) {
     loadEnergyAnalytics(false);
     onOccupancyDeviceSelected();
     onAppliancesDeviceSelected();
+    onAlertsDeviceSelected();
 }
 
 function onEnergyRefresh() {
@@ -4973,7 +4979,1044 @@ function initializeAppliances() {
 }
 
 
-// 13. INITIALIZE APPLICATION
+// 13. ANOMALY ALERTS: STORED EVENTS AND ACKNOWLEDGEMENT
+//
+// Task 15F-J. Lists the selected device's stored anomaly events and lets a
+// person acknowledge them, through the existing alert endpoints
+// (backend/api/alert_schemas.py, backend/services/alert_service.py):
+//
+//   GET  /api/v1/alerts?device_id&[appliance_name]&[acknowledged]&[end_time]&limit&offset
+//        -> { success, filters{device_id, appliance_name, acknowledged,
+//             start_time, end_time}, pagination{limit, offset, returned,
+//             total, has_more}, items[AlertItem] }, newest first
+//   POST /api/v1/alerts/{event_id}/acknowledge   (no body, no query)
+//        -> { success, already_acknowledged, alert: AlertItem }
+//
+// AlertItem: event_id, device_id, appliance_name (Fan|LED), detected_at,
+// reading_id, sequence (or null), source, state (ON|OFF), power_w,
+// anomaly_score, threshold, severity, status (unacknowledged|acknowledged),
+// acknowledged, acknowledged_at (null until acknowledged).
+//
+// Every value shown comes from those responses: filtering and paging are
+// done by the backend, severity is shown as stored (telemetry stores
+// "warning"; the database allows info, warning, error, critical), and the
+// score is the model's anomaly score (not a probability). Nothing here
+// detects anomalies, and an empty list is never described as "safe".
+//
+// Requests: one load at a time (device list, then the filtered first page
+// and the device's counts), one "Load more" page at a time, and one
+// acknowledgement per alert at a time. A newer device, filter or refresh
+// cancels the older load; a response that arrives anyway is ignored.
+// Acknowledgements are never cancelled (the backend may already have
+// stored them); their results are applied to the list only if it still
+// shows that alert. Refresh is manual: nothing polls.
+
+const ALERT_PAGE_SIZE = 50;
+const ALERT_APPLIANCES = ["Fan", "LED"];
+const ALERT_STATES = ["ON", "OFF"];
+// backend/database.py SEVERITIES: the values the database accepts
+const ALERT_SEVERITIES = ["info", "warning", "error", "critical"];
+const ALERT_FILTER_LABELS = {
+    appliance: { all: "all appliances", Fan: "Fan only", LED: "LED only" },
+    status: { all: "all statuses", unacknowledged: "unacknowledged only", acknowledged: "acknowledged only" }
+};
+// backend/main.py CROSS_SITE_DETAIL (HTTP 403 for a foreign Origin)
+const ALERT_CROSS_SITE_DETAIL = "Alerts can only be acknowledged from this computer's dashboard.";
+
+const alertsModule = {
+    filters: { appliance: "all", status: "all" },
+    list: null,          // the loaded pages for one device and one filter
+    listError: null,     // { deviceId, key, message }
+    summary: null,       // the device's stored counts
+    summaryError: null,  // { deviceId, message }
+    loadedDeviceId: null,
+    lastSuccessAt: null,
+    request: null,       // { kind, manual, received, controller }
+    pageRequest: null,   // { list, controller }
+    pageError: null,     // { list, message }
+    acks: new Map(),     // event id -> { deviceId } while its request is pending
+    ackResults: new Map() // event id -> { deviceId, kind: "done"|"already"|"failed", message }
+};
+
+function alertsViewActive() {
+    const view = document.getElementById("alertsView");
+    return Boolean(view) && !view.hidden;
+}
+
+function alertFilterKey(filters) {
+    return `${filters.appliance}|${filters.status}`;
+}
+
+function alertFilterValue(filters) {
+    return {
+        appliance_name: filters.appliance === "all" ? null : filters.appliance,
+        acknowledged: filters.status === "all" ? null : filters.status === "acknowledged"
+    };
+}
+
+// ---------- Response checks ----------
+
+function isPositiveId(value) {
+    return Number.isSafeInteger(value) && value > 0;
+}
+
+// One alert, or null when it cannot be shown as a stored event. The
+// event, appliance, detection time and acknowledgement must be readable;
+// any other missing value stays missing (null), never 0 or OFF.
+function readAlert(item, deviceId) {
+    if (!isPlainObject(item) || !isPositiveId(item.event_id) || item.device_id !== deviceId
+        || !ALERT_APPLIANCES.includes(item.appliance_name) || !isStoredTime(item.detected_at)
+        || typeof item.acknowledged !== "boolean"
+        || item.status !== (item.acknowledged ? "acknowledged" : "unacknowledged")) {
+        return null;
+    }
+    const acknowledgedAt = item.acknowledged_at === undefined ? null : item.acknowledged_at;
+    if (item.acknowledged ? !isStoredTime(acknowledgedAt) : acknowledgedAt !== null) return null;
+
+    const optional = (value, check) => (value === undefined || value === null ? null : (check(value) ? value : undefined));
+    const values = {
+        readingId: optional(item.reading_id, isPositiveId),
+        sequence: optional(item.sequence, value => Number.isSafeInteger(value) && value >= 0),
+        source: optional(item.source, value => isText(value) && value.length > 0),
+        state: optional(item.state, value => ALERT_STATES.includes(value)),
+        power: optional(item.power_w, value => isFiniteNumber(value) && value >= 0),
+        score: optional(item.anomaly_score, isFiniteNumber),
+        threshold: optional(item.threshold, isFiniteNumber),
+        severity: optional(item.severity, value => isText(value) && value.trim().length > 0)
+    };
+    // A value of the wrong type is not a stored value.
+    if (Object.values(values).some(value => value === undefined)) return null;
+    return {
+        id: item.event_id,
+        deviceId,
+        appliance: item.appliance_name,
+        detectedAt: item.detected_at,
+        time: Date.parse(item.detected_at),
+        acknowledged: item.acknowledged,
+        acknowledgedAt: item.acknowledged ? Date.parse(acknowledgedAt) : null,
+        ...values
+    };
+}
+
+// GET /api/v1/alerts: the envelope must answer exactly the query sent.
+function readAlertPage(body, deviceId, filters, offset, limit, endTime) {
+    if (!isPlainObject(body) || body.success !== true || !isPlainObject(body.filters)
+        || !isPagination(body.pagination) || !Array.isArray(body.items)) {
+        return null;
+    }
+    const expected = alertFilterValue(filters);
+    const echo = body.filters;
+    const page = body.pagination;
+    if (echo.device_id !== deviceId || echo.appliance_name !== expected.appliance_name
+        || echo.acknowledged !== expected.acknowledged || !isStoredTime(echo.end_time)
+        || (endTime !== null && echo.end_time !== endTime)
+        || page.limit !== limit || page.offset !== offset || page.returned !== body.items.length
+        || body.items.length > limit || page.total < offset + page.returned
+        || page.has_more !== (offset + page.returned < page.total)) {
+        return null;
+    }
+    const records = [];
+    let unreadable = 0;
+    for (const item of body.items) {
+        const record = readAlert(item, deviceId);
+        if (record === null) {
+            unreadable += 1;
+            continue;
+        }
+        // A readable alert that contradicts the filter is not this answer.
+        if ((expected.appliance_name !== null && record.appliance !== expected.appliance_name)
+            || (expected.acknowledged !== null && record.acknowledged !== expected.acknowledged)) {
+            return null;
+        }
+        records.push(record);
+    }
+    return {
+        endTime: echo.end_time, records, unreadable,
+        offset, returned: page.returned, total: page.total, hasMore: page.has_more
+    };
+}
+
+function readAcknowledgement(body, eventId, deviceId) {
+    if (!isPlainObject(body) || body.success !== true || typeof body.already_acknowledged !== "boolean") {
+        return null;
+    }
+    const record = readAlert(body.alert, deviceId);
+    if (!record || record.id !== eventId || !record.acknowledged) return null;
+    return { record, already: body.already_acknowledged };
+}
+
+// ---------- Requests ----------
+
+function alertQuery(deviceId, filters, offset, limit, endTime) {
+    const value = alertFilterValue(filters);
+    const params = { device_id: deviceId };
+    if (value.appliance_name !== null) params.appliance_name = value.appliance_name;
+    if (value.acknowledged !== null) params.acknowledged = String(value.acknowledged);
+    if (endTime !== null) params.end_time = endTime;
+    params.limit = limit;
+    params.offset = offset;
+    return params;
+}
+
+async function fetchAlertPage(deviceId, filters, offset, endTime, signal, limit = ALERT_PAGE_SIZE) {
+    const body = await fetchEnergyApi("/api/v1/alerts", alertQuery(deviceId, filters, offset, limit, endTime), signal);
+    const page = readAlertPage(body, deviceId, filters, offset, limit, endTime);
+    if (!page) throw new EnergyRequestError("malformed");
+    return page;
+}
+
+// The device's stored counts, all up to one end time (the first page's
+// when it was received): every alert, unacknowledged ones and Fan ones.
+// Acknowledged and LED counts are the differences, from the same snapshot.
+async function fetchAlertSummary(deviceId, endTime, signal) {
+    const count = (filters, upTo) => fetchAlertPage(deviceId, filters, 0, upTo, signal, 1);
+    const all = await count({ appliance: "all", status: "all" }, endTime);
+    // Without a list end time, the first count's own end time is used.
+    const [open, fan] = await Promise.all([
+        count({ appliance: "all", status: "unacknowledged" }, all.endTime),
+        count({ appliance: "Fan", status: "all" }, all.endTime)
+    ]);
+    if (open.endTime !== all.endTime || fan.endTime !== all.endTime
+        || open.total > all.total || fan.total > all.total) {
+        throw new EnergyRequestError("malformed");
+    }
+    return { endTime: all.endTime, all: all.total, open: open.total, fan: fan.total };
+}
+
+// The acknowledgement is the dashboard's only write: a POST with no body,
+// no query and no custom header. It is never aborted, because the backend
+// may already have stored it.
+async function postAlertAcknowledgement(eventId) {
+    let response;
+    let text;
+    try {
+        response = await fetch(`${API_BASE_URL}/api/v1/alerts/${encodeURIComponent(eventId)}/acknowledge`, {
+            method: "POST",
+            cache: "no-store"
+        });
+        text = await response.text();
+    } catch (error) {
+        throw new EnergyRequestError("network");
+    }
+    let body;
+    try {
+        body = JSON.parse(text);
+    } catch (error) {
+        body = undefined;
+    }
+    if (!response.ok) {
+        const error = energyErrorFromResponse(response.status, body);
+        if (response.status === 403 && isPlainObject(body) && isText(body.detail)) error.detail = body.detail;
+        throw error;
+    }
+    if (body === undefined) throw new EnergyRequestError("malformed", response.status);
+    return body;
+}
+
+// ---------- Messages ----------
+
+function describeAlertsError(error, deviceId) {
+    if (error && error.kind === "access_denied") {
+        return "Access denied (HTTP 403): the alert endpoints answer only on the computer running the backend.";
+    }
+    return describeEnergyError(error, deviceId);
+}
+
+function describeAcknowledgementError(error, eventId) {
+    switch (error && error.kind) {
+        case "network":
+            return `The backend at ${API_BASE_URL} could not be reached, so the acknowledgement was not confirmed. `
+                + "The alert is still shown as unacknowledged; use Refresh to check its stored status.";
+        case "access_denied":
+            return error.detail === ALERT_CROSS_SITE_DETAIL
+                ? "Refused (HTTP 403): alerts can be acknowledged only from this computer's dashboard address."
+                : "Access denied (HTTP 403): alerts can be acknowledged only on the computer running the backend.";
+        case "not_found":
+            return `Alert #${eventId} was not found (HTTP 404). Use Refresh to reload the list.`;
+        case "invalid_request":
+            return "The backend rejected the request as invalid (HTTP 422); nothing was acknowledged.";
+        case "unavailable":
+            return "The database is unavailable (HTTP 503); the alert was not acknowledged. Try again later.";
+        case "malformed":
+            return "The backend's reply was in an unexpected format, so the acknowledgement was not confirmed. "
+                + "Use Refresh to check the alert's stored status.";
+        case "http":
+            return `The backend could not acknowledge the alert (HTTP ${error.status}).`;
+        default:
+            return "The acknowledgement failed for an unknown reason.";
+    }
+}
+
+function describeAppliedFilters(filters) {
+    return `${ALERT_FILTER_LABELS.appliance[filters.appliance]}, ${ALERT_FILTER_LABELS.status[filters.status]}`;
+}
+
+function describeAlertSource(source) {
+    if (source === null) return { name: "Not recorded", note: "" };
+    return OCCUPANCY_SOURCES[source] || { name: source, note: "Source label as stored by the backend." };
+}
+
+function formatAlertNumber(value) {
+    return value === null ? DASH_TEXT : formatNumber(value, 4);
+}
+
+// ---------- State ----------
+
+function currentAlertList() {
+    const list = alertsModule.list;
+    return list && list.deviceId === energyAnalytics.selectedDeviceId
+        && list.key === alertFilterKey(alertsModule.filters) ? list : null;
+}
+
+function currentAlertListError() {
+    const error = alertsModule.listError;
+    return error && error.deviceId === energyAnalytics.selectedDeviceId
+        && error.key === alertFilterKey(alertsModule.filters) ? error : null;
+}
+
+function currentAlertSummary() {
+    const summary = alertsModule.summary;
+    return summary && summary.deviceId === energyAnalytics.selectedDeviceId ? summary : null;
+}
+
+function currentAlertSummaryError() {
+    const error = alertsModule.summaryError;
+    return error && error.deviceId === energyAnalytics.selectedDeviceId ? error : null;
+}
+
+function alertsLoading() {
+    return Boolean(alertsModule.request);
+}
+
+function newAlertList(deviceId, filters, page, receivedAt) {
+    const list = {
+        deviceId,
+        filters: { ...filters },
+        key: alertFilterKey(filters),
+        endTime: page.endTime,
+        records: [],
+        ids: new Set(),
+        total: page.total,
+        hasMore: false,
+        nextOffset: 0,
+        leftFilter: 0,
+        unreadable: 0,
+        repeated: 0,
+        receivedAt,
+        outdated: false
+    };
+    addAlertPage(list, page);
+    return list;
+}
+
+// Adds a page newest-first; an alert already listed is counted, not shown twice.
+function addAlertPage(list, page) {
+    page.records.forEach(record => {
+        if (list.ids.has(record.id)) {
+            list.repeated += 1;
+            return;
+        }
+        list.ids.add(record.id);
+        list.records.push(record);
+    });
+    list.unreadable += page.unreadable;
+    list.total = page.total;
+    // An empty page ends the list even if the counts disagree.
+    list.hasMore = page.hasMore && page.returned > 0;
+    list.nextOffset = page.offset + page.returned;
+    list.leftFilter = 0;
+}
+
+function clearLoadedAlerts() {
+    cancelAlertsPage();
+    alertsModule.list = null;
+    alertsModule.listError = null;
+    alertsModule.summary = null;
+    alertsModule.summaryError = null;
+    alertsModule.pageError = null;
+    alertsModule.loadedDeviceId = null;
+    alertsModule.lastSuccessAt = null;
+    alertsModule.ackResults.clear();
+}
+
+function cancelAlertsRequest() {
+    const request = alertsModule.request;
+    if (!request) return;
+    alertsModule.request = null;
+    if (request.controller) request.controller.abort();
+}
+
+function cancelAlertsPage() {
+    const page = alertsModule.pageRequest;
+    if (!page) return;
+    alertsModule.pageRequest = null;
+    if (page.controller) page.controller.abort();
+}
+
+// ---------- Rendering ----------
+
+function setAlertsStatus(state, message) {
+    document.getElementById("alertsStatus").dataset.state = state;
+    document.getElementById("alertsFreshness").textContent = message;
+}
+
+function setAlertsSource(list) {
+    const chip = document.getElementById("alertsSource");
+    if (!list) {
+        chip.className = "chip chip--muted";
+        chip.textContent = "Source: not loaded";
+        return;
+    }
+    const sources = [...new Set(list.records.map(record => record.source).filter(source => source !== null))];
+    if (sources.length === 0) {
+        chip.className = "chip chip--muted";
+        chip.textContent = list.records.length === 0 ? "Source: no alerts" : "Source: not recorded";
+        return;
+    }
+    const source = sources.length === 1 ? sources[0] : "mixed";
+    chip.className = source === "esp32" ? "chip chip--accent" : "chip chip--demo";
+    chip.textContent = `Source: ${ENERGY_SOURCE_LABELS[source] || source}`;
+}
+
+function renderLastAlertsUpdate() {
+    const element = document.getElementById("alertsLastUpdate");
+    const current = alertsModule.lastSuccessAt && alertsModule.loadedDeviceId === energyAnalytics.selectedDeviceId;
+    element.hidden = !current;
+    element.textContent = current
+        ? `Last successful update: ${formatClock(alertsModule.lastSuccessAt)} (time this page received the data)`
+        : "";
+}
+
+function updateAlertsControls() {
+    setButtonBusy(document.getElementById("alertsRefresh"), alertsLoading(), "Loading...");
+    const noDevice = !energyAnalytics.selectedDeviceId;
+    document.querySelectorAll('#alertsFilters input[type="radio"]').forEach(input => {
+        input.disabled = noDevice;
+    });
+    updateDeviceSelect();
+}
+
+function renderAppliedFilters() {
+    const element = document.getElementById("alertsApplied");
+    const deviceId = energyAnalytics.selectedDeviceId;
+    const now = Date.now();
+    element.textContent = `Showing: ${describeAppliedFilters(alertsModule.filters)}`
+        + `${deviceId ? ` for ${deviceId}` : ""}. Times in your browser's time zone, ${describeTimeZone(now, now)}.`;
+}
+
+function renderAlertsSummary() {
+    const section = document.getElementById("alertsSummary");
+    const note = document.getElementById("alertsSummaryNote");
+    const summary = currentAlertSummary();
+    const error = currentAlertSummaryError();
+    const set = (key, value, meta) => {
+        document.getElementById(`alertsCount${key}Value`).textContent = value;
+        document.getElementById(`alertsCount${key}Meta`).textContent = meta;
+    };
+    const notes = [];
+    if (summary) {
+        const upTo = formatRecordTime(Date.parse(summary.endTime));
+        const acknowledged = summary.all - summary.open;
+        set("All", formatNumber(summary.all, 0), `Stored up to ${upTo}, Fan and LED, any status.`);
+        set("Open", formatNumber(summary.open, 0), `${formatNumber(acknowledged, 0)} acknowledged.`);
+        set("Fan", formatNumber(summary.fan, 0), "Stored Fan alerts, any status.");
+        set("Led", formatNumber(summary.all - summary.fan, 0), "Stored LED alerts, any status.");
+        section.dataset.state = summary.outdated ? "outdated" : "ready";
+        if (summary.outdated) notes.push(`Out of date: these counts were received at ${formatClock(summary.receivedAt)} and could not be refreshed.`);
+        if (summary.acksSince > 0) {
+            notes.push(`${summary.acksSince} ${summary.acksSince === 1 ? "alert was" : "alerts were"} acknowledged here since these counts were loaded; use Refresh to update them.`);
+        }
+    } else {
+        const loading = alertsLoading() && Boolean(energyAnalytics.selectedDeviceId);
+        const meta = loading ? "Loading..." : (error ? "Not available." : "");
+        set("All", DASH_TEXT, meta || "All Fan and LED alerts stored for the device.");
+        set("Open", DASH_TEXT, meta || "Stored alerts not yet reviewed.");
+        set("Fan", DASH_TEXT, meta || "Stored for the Fan.");
+        set("Led", DASH_TEXT, meta || "Stored for the LED.");
+        section.dataset.state = loading ? "loading" : (error ? "error" : "empty");
+        if (error && !loading) notes.push(`Counts not available: ${error.message}`);
+    }
+    note.hidden = notes.length === 0;
+    note.textContent = notes.join(" ");
+}
+
+function alertFact(label, value, extra) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "al-fact";
+    const term = document.createElement("dt");
+    term.textContent = label;
+    const detail = document.createElement("dd");
+    detail.textContent = value;
+    if (extra) {
+        const small = document.createElement("span");
+        small.className = "al-fact-note";
+        small.textContent = extra;
+        detail.append(" ", small);
+    }
+    wrapper.append(term, detail);
+    return wrapper;
+}
+
+function describeScore(record) {
+    if (record.score === null || record.threshold === null) return "";
+    return record.score >= record.threshold
+        ? "At or above the stored threshold."
+        : "Below the stored threshold as returned.";
+}
+
+function buildAlertRow(record, list) {
+    const item = document.createElement("li");
+    item.className = "al-item";
+    item.dataset.eventId = String(record.id);
+    item.dataset.appliance = record.appliance;
+    item.dataset.acknowledged = String(record.acknowledged);
+
+    const article = document.createElement("article");
+    article.className = `al-row al-row--${record.appliance.toLowerCase()}`;
+    article.setAttribute("aria-labelledby", `alertTitle${record.id}`);
+    article.tabIndex = -1;
+
+    const head = document.createElement("header");
+    head.className = "al-row-head";
+    const icon = document.createElement("span");
+    icon.className = `al-row-icon al-row-icon--${record.appliance.toLowerCase()}`;
+    icon.appendChild(iconNode(record.appliance === "Fan" ? "i-fan" : "i-bulb"));
+    const heading = document.createElement("div");
+    heading.className = "al-row-heading";
+    const title = document.createElement("h4");
+    title.id = `alertTitle${record.id}`;
+    title.textContent = `${record.appliance} anomaly event`;
+    const when = document.createElement("p");
+    when.className = "al-row-time";
+    const time = document.createElement("time");
+    time.dateTime = record.detectedAt;
+    time.textContent = `Detected ${formatRecordTime(record.time)}`;
+    when.appendChild(time);
+    heading.append(title, when);
+
+    const badges = document.createElement("div");
+    badges.className = "al-badges";
+    const severity = document.createElement("span");
+    severity.className = "al-severity";
+    severity.dataset.severity = record.severity !== null && ALERT_SEVERITIES.includes(record.severity) ? record.severity : "other";
+    severity.textContent = record.severity === null ? "Severity not recorded" : record.severity;
+    severity.title = "Severity as stored by the backend";
+    const status = document.createElement("span");
+    status.className = "al-status";
+    status.dataset.status = record.acknowledged ? "acknowledged" : "unacknowledged";
+    status.textContent = record.acknowledged ? "Acknowledged" : "Unacknowledged";
+    badges.append(severity, status);
+    head.append(icon, heading, badges);
+
+    const facts = document.createElement("dl");
+    facts.className = "al-facts";
+    const source = describeAlertSource(record.source);
+    const readingParts = [];
+    readingParts.push(record.readingId === null ? "Reading not recorded" : `Reading #${record.readingId}`);
+    readingParts.push(record.sequence === null ? "sequence not recorded" : `sequence ${record.sequence}`);
+    facts.append(
+        alertFact("Recorded power", record.power === null ? "Not recorded" : `${formatNumber(record.power, 1)} W`),
+        alertFact("State at detection", record.state === null ? "Not recorded" : record.state),
+        alertFact("Anomaly score", formatAlertNumber(record.score), "model score, not a probability"),
+        alertFact("Stored threshold", formatAlertNumber(record.threshold), describeScore(record)),
+        alertFact("Source", source.name, source.note),
+        alertFact("Event and reading", `Event #${record.id} · ${readingParts.join(" · ")}`)
+    );
+
+    const foot = document.createElement("footer");
+    foot.className = "al-row-foot";
+    const ackNote = document.createElement("p");
+    ackNote.className = "al-ack-note";
+    ackNote.id = `alertAck${record.id}`;
+    const pending = alertsModule.acks.has(record.id);
+    const result = alertsModule.ackResults.get(record.id);
+    const resultHere = result && result.deviceId === list.deviceId ? result : null;
+    if (record.acknowledged) {
+        ackNote.dataset.state = "acknowledged";
+        ackNote.textContent = `Acknowledged ${formatRecordTime(record.acknowledgedAt)}.`;
+        if (resultHere && resultHere.kind === "already") {
+            ackNote.textContent += " It had already been acknowledged before this request; nothing was changed.";
+        }
+        if (list.filters.status === "unacknowledged") {
+            ackNote.textContent += " It no longer matches the Unacknowledged filter and stays listed until you refresh.";
+        }
+    } else if (pending) {
+        ackNote.dataset.state = "pending";
+        ackNote.textContent = "Acknowledging... waiting for the backend.";
+    } else if (resultHere && resultHere.kind === "failed") {
+        ackNote.dataset.state = "failed";
+        ackNote.textContent = `Not acknowledged: ${resultHere.message}`;
+    } else {
+        ackNote.dataset.state = "open";
+        ackNote.textContent = "Not yet acknowledged.";
+    }
+    ackNote.setAttribute("role", "status");
+    foot.appendChild(ackNote);
+
+    if (!record.acknowledged) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "btn btn--secondary al-ack";
+        button.dataset.eventId = String(record.id);
+        button.dataset.label = "Acknowledge";
+        button.setAttribute("aria-describedby", `alertTitle${record.id} alertAck${record.id}`);
+        const label = document.createElement("span");
+        label.className = "btn-label";
+        label.textContent = "Acknowledge";
+        button.appendChild(label);
+        foot.appendChild(button);
+        if (pending) setButtonBusy(button, true, "Acknowledging...");
+    }
+
+    article.append(head, facts, foot);
+    item.appendChild(article);
+    return item;
+}
+
+function alertsEmptyReason(list, error) {
+    const selected = energyAnalytics.selectedDeviceId;
+    if (!selected) {
+        return ["No device selected", "Alerts will appear when a device is selected."];
+    }
+    if (!list) {
+        if (alertsLoading()) return ["Loading...", `Requesting stored alerts for ${selected} (${describeAppliedFilters(alertsModule.filters)}).`];
+        if (error) return ["Alerts not available", error.message];
+        return ["No alerts loaded yet", "Use Refresh to load the stored alerts."];
+    }
+    if (list.records.length > 0) return null;
+    const caveat = "This only means that no stored event matches the query; it does not show that the appliances are working correctly.";
+    if (list.unreadable > 0) {
+        return ["The returned alerts could not be read", `${list.unreadable} returned ${list.unreadable === 1 ? "alert was" : "alerts were"} incomplete, so nothing is shown. Use Refresh to try again.`];
+    }
+    const summary = currentAlertSummary();
+    const filtered = list.key !== alertFilterKey({ appliance: "all", status: "all" });
+    const elsewhere = filtered && summary && summary.all > 0
+        ? ` ${formatNumber(summary.all, 0)} ${summary.all === 1 ? "alert is" : "alerts are"} stored for this device in total.`
+        : "";
+    return ["No anomaly alerts were recorded for this device and filter.", `${caveat}${elsewhere}`];
+}
+
+function describeAlertListCount(list) {
+    const shown = list.records.length;
+    const upTo = formatRecordTime(Date.parse(list.endTime));
+    const parts = [];
+    if (list.hasMore) {
+        parts.push(`Showing ${formatNumber(shown, 0)} of ${formatNumber(list.total, 0)} stored alerts that match, newest first, up to ${upTo}. Older ones are not loaded yet.`);
+    } else {
+        parts.push(`Showing all ${formatNumber(shown, 0)} stored ${shown === 1 ? "alert" : "alerts"} that match, newest first, up to ${upTo}.`);
+    }
+    if (list.unreadable > 0) parts.push(`${list.unreadable} returned ${list.unreadable === 1 ? "alert was" : "alerts were"} incomplete and ${list.unreadable === 1 ? "is" : "are"} not shown.`);
+    if (list.repeated > 0) parts.push(`${list.repeated} ${list.repeated === 1 ? "alert was" : "alerts were"} returned again on a later page and listed once.`);
+    const acknowledged = list.records.filter(record => record.acknowledged).length;
+    if (shown > 0 && acknowledged === shown && list.filters.status !== "acknowledged") {
+        parts.push("All listed alerts are acknowledged.");
+    }
+    return parts.join(" ");
+}
+
+function renderAlertsList() {
+    const card = document.getElementById("alertsListCard");
+    const listElement = document.getElementById("alertsList");
+    const empty = document.getElementById("alertsEmpty");
+    const foot = document.getElementById("alertsListFoot");
+    const more = document.getElementById("alertsMore");
+    const moreError = document.getElementById("alertsMoreError");
+    const outdated = document.getElementById("alertsListOutdated");
+    const list = currentAlertList();
+    const error = currentAlertListError();
+
+    // Keep the keyboard position across a redraw.
+    const active = document.activeElement;
+    const focusId = active && listElement.contains(active)
+        ? Number(active.closest("[data-event-id]") && active.closest("[data-event-id]").dataset.eventId) : null;
+
+    listElement.replaceChildren(...(list ? list.records.map(record => buildAlertRow(record, list)) : []));
+    const reason = alertsEmptyReason(list, error);
+    empty.hidden = reason === null;
+    if (reason) {
+        document.getElementById("alertsEmptyTitle").textContent = reason[0];
+        document.getElementById("alertsEmptyText").textContent = reason[1];
+    }
+    card.dataset.state = list
+        ? (list.records.length > 0 ? "ready" : "empty")
+        : (alertsLoading() ? "loading" : (error ? "error" : "idle"));
+
+    foot.hidden = !list || list.records.length === 0;
+    document.getElementById("alertsCount").textContent = list ? describeAlertListCount(list) : "";
+    more.hidden = !list || !list.hasMore;
+    const paging = Boolean(alertsModule.pageRequest) && alertsModule.pageRequest.list === list;
+    if (list && list.hasMore) {
+        setButtonBusy(more, paging, "Loading...");
+        if (!paging) {
+            const remaining = Math.max(0, list.total - list.records.length);
+            more.querySelector(".btn-label").textContent = `Load ${formatNumber(Math.min(ALERT_PAGE_SIZE, remaining), 0)} more`;
+            more.disabled = alertsLoading();
+        }
+    }
+    const pageError = alertsModule.pageError && alertsModule.pageError.list === list ? alertsModule.pageError : null;
+    moreError.hidden = !pageError;
+    moreError.textContent = pageError ? `Could not load more alerts: ${pageError.message}` : "";
+
+    outdated.hidden = !(list && list.outdated);
+    outdated.textContent = list && list.outdated
+        ? `Out of date: this list was received at ${formatClock(list.receivedAt)} and could not be refreshed.`
+        : "";
+
+    if (focusId) {
+        const row = listElement.querySelector(`[data-event-id="${focusId}"]`);
+        const target = row && (row.querySelector(".al-ack:not([disabled])") || row.querySelector(".al-row"));
+        if (target) target.focus();
+    }
+}
+
+function renderAlertsOutdated() {
+    const element = document.getElementById("alertsOutdated");
+    const parts = [];
+    const list = currentAlertList();
+    const summary = currentAlertSummary();
+    if (list && list.outdated) parts.push("the alert list");
+    if (summary && summary.outdated) parts.push("the counts");
+    element.hidden = parts.length === 0;
+    element.textContent = parts.length === 0 ? ""
+        : `Out of date: ${parts.join(" and ")} could not be refreshed; the values shown are from an earlier update.`;
+}
+
+function renderAlertsData() {
+    renderAppliedFilters();
+    renderAlertsSummary();
+    renderAlertsList();
+    renderAlertsOutdated();
+    renderLastAlertsUpdate();
+    updateAlertsControls();
+}
+
+// ---------- Loading ----------
+
+function describeLoadedAlerts(deviceId, list) {
+    if (list.records.length === 0) {
+        return list.key === alertFilterKey({ appliance: "all", status: "all" })
+            ? { state: "empty", message: `No anomaly alerts are stored for ${deviceId}.` }
+            : { state: "empty", message: `No anomaly alerts were recorded for ${deviceId} with this filter (${describeAppliedFilters(list.filters)}).` };
+    }
+    const open = list.records.filter(record => !record.acknowledged).length;
+    return {
+        state: "ready",
+        message: `${formatNumber(list.total, 0)} stored ${list.total === 1 ? "alert matches" : "alerts match"} for ${deviceId} `
+            + `(${describeAppliedFilters(list.filters)}); ${formatNumber(list.records.length, 0)} loaded, `
+            + `${formatNumber(open, 0)} of them unacknowledged.`
+    };
+}
+
+function showAlertsFailure(message, request) {
+    const selected = energyAnalytics.selectedDeviceId;
+    let kept = false;
+    const list = alertsModule.list;
+    if (!request.received.list && list && list.deviceId === selected && list.key === request.key) {
+        list.outdated = true;
+        kept = true;
+    }
+    const summary = alertsModule.summary;
+    if (request.summary && !request.received.summary && summary && summary.deviceId === selected) {
+        summary.outdated = true;
+        kept = true;
+    }
+    if (kept) setAlertsStatus("stale", `${message} Values marked out of date are from an earlier update.`);
+    else setAlertsStatus("error", message);
+    if (request.manual) showNotification(`Refresh failed: ${message}`, "error");
+}
+
+// discover: reload the device list first (first visit and Refresh).
+// summary: also reload the device's counts (not needed for a filter change).
+async function loadAlerts(discover, manual = false, summary = true) {
+    if (!alertsViewActive()) return;
+    cancelAlertsRequest();
+    cancelAlertsPage();
+
+    const request = {
+        kind: discover ? "devices" : "alerts",
+        manual,
+        summary,
+        key: alertFilterKey(alertsModule.filters),
+        received: {},
+        controller: typeof AbortController === "function" ? new AbortController() : null
+    };
+    const signal = request.controller ? request.controller.signal : undefined;
+    alertsModule.request = request;
+    alertsModule.pageError = null;
+    updateAlertsControls();
+
+    let note = "";
+    try {
+        if (discover) {
+            setAlertsStatus("loading", "Loading registered devices...");
+            const body = await fetchEnergyApi("/api/v1/devices", { limit: DEVICE_LIST_LIMIT }, signal);
+            if (alertsModule.request !== request) return;
+            const list = validateDeviceList(body);
+            if (!list) throw new EnergyRequestError("malformed");
+            note = applyDeviceList(list);
+            if (!energyAnalytics.selectedDeviceId) {
+                setAlertsStatus("empty",
+                    "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+                setAlertsSource(null);
+                return;
+            }
+            request.kind = "alerts";
+            updateAlertsControls();
+        }
+
+        const deviceId = energyAnalytics.selectedDeviceId;
+        const filters = { ...alertsModule.filters };
+        request.key = alertFilterKey(filters);
+        setAlertsStatus("loading", `Loading stored alerts for ${deviceId} (${describeAppliedFilters(filters)})...`);
+        renderAlertsData();
+
+        // The list first: its end time is the snapshot the counts use.
+        let page = null;
+        let listError = null;
+        try {
+            page = await fetchAlertPage(deviceId, filters, 0, null, signal);
+        } catch (error) {
+            if (isAbortError(error)) throw error;
+            listError = error;
+        }
+        if (alertsModule.request !== request) return;
+        const receivedAt = new Date();
+        if (page) {
+            alertsModule.list = newAlertList(deviceId, filters, page, receivedAt);
+            alertsModule.listError = null;
+            request.received.list = true;
+        } else {
+            alertsModule.listError = { deviceId, key: request.key, message: describeAlertsError(listError, deviceId) };
+        }
+        renderAlertsData();
+
+        let summaryError = null;
+        if (summary) {
+            try {
+                const counts = await fetchAlertSummary(deviceId, page ? page.endTime : null, signal);
+                if (alertsModule.request !== request) return;
+                alertsModule.summary = { deviceId, ...counts, receivedAt: new Date(), outdated: false, acksSince: 0 };
+                alertsModule.summaryError = null;
+                request.received.summary = true;
+            } catch (error) {
+                if (isAbortError(error)) throw error;
+                if (alertsModule.request !== request) return;
+                summaryError = error;
+                alertsModule.summaryError = { deviceId, message: describeAlertsError(error, deviceId) };
+            }
+        }
+
+        if (listError || summaryError) {
+            const parts = [];
+            if (listError) parts.push(`the alert list (${shortEnergyError(listError)})`);
+            if (summaryError) parts.push(`the counts (${shortEnergyError(summaryError)})`);
+            const same = listError && summaryError && listError.kind === summaryError.kind;
+            const message = same || (listError && !summary)
+                ? describeAlertsError(listError, deviceId)
+                : `Could not load ${parts.join(" or ")}. Use Refresh to try again.`;
+            showAlertsFailure(`${note ? `${note} ` : ""}${message}`, request);
+            setAlertsSource(currentAlertList());
+            return;
+        }
+        alertsModule.loadedDeviceId = deviceId;
+        alertsModule.lastSuccessAt = new Date();
+        const loaded = describeLoadedAlerts(deviceId, alertsModule.list);
+        setAlertsStatus(loaded.state, `${note ? `${note} ` : ""}${loaded.message}`);
+        setAlertsSource(alertsModule.list);
+        if (manual) showNotification(`Alerts refreshed for ${deviceId}.`, "success");
+    } catch (error) {
+        if (alertsModule.request !== request || isAbortError(error)) return;
+        // Only the device list can fail here.
+        showAlertsFailure(describeAlertsError(error, energyAnalytics.selectedDeviceId), request);
+        setAlertsSource(currentAlertList());
+    } finally {
+        if (alertsModule.request === request) {
+            alertsModule.request = null;
+            renderAlertsData();
+        }
+    }
+}
+
+async function loadMoreAlerts() {
+    if (alertsModule.request || alertsModule.pageRequest) return; // one at a time
+    const list = currentAlertList();
+    if (!list || !list.hasMore) return;
+    const page = { list, controller: typeof AbortController === "function" ? new AbortController() : null };
+    alertsModule.pageRequest = page;
+    alertsModule.pageError = null;
+    renderAlertsList();
+    // Alerts acknowledged here under the Unacknowledged filter have left the
+    // filtered set, so the next page starts that many places earlier.
+    const offset = Math.max(0, list.nextOffset - list.leftFilter);
+    try {
+        const result = await fetchAlertPage(list.deviceId, list.filters, offset, list.endTime,
+            page.controller ? page.controller.signal : undefined);
+        if (alertsModule.pageRequest !== page || currentAlertList() !== list) return;
+        addAlertPage(list, result);
+        setAlertsSource(list);
+    } catch (error) {
+        if (alertsModule.pageRequest !== page || isAbortError(error)) return;
+        alertsModule.pageError = { list, message: describeAlertsError(error, list.deviceId) };
+    } finally {
+        if (alertsModule.pageRequest === page) {
+            alertsModule.pageRequest = null;
+            renderAlertsList();
+        }
+    }
+}
+
+// ---------- Acknowledgement ----------
+
+async function acknowledgeAlert(eventId) {
+    if (alertsModule.acks.has(eventId)) return; // already waiting for this alert
+    const list = currentAlertList();
+    const record = list && list.records.find(item => item.id === eventId);
+    if (!record || record.acknowledged) return;
+    const deviceId = list.deviceId;
+    alertsModule.acks.set(eventId, { deviceId });
+    alertsModule.ackResults.delete(eventId);
+    renderAlertsList();
+
+    let outcome;
+    try {
+        const body = await postAlertAcknowledgement(eventId);
+        const result = readAcknowledgement(body, eventId, deviceId);
+        if (!result) throw new EnergyRequestError("malformed");
+        outcome = { ok: true, ...result };
+    } catch (error) {
+        outcome = { ok: false, message: describeAcknowledgementError(error, eventId) };
+    }
+    alertsModule.acks.delete(eventId);
+    applyAcknowledgement(eventId, deviceId, outcome);
+}
+
+// Applies a confirmed result to every loaded copy of the alert (only the
+// backend's returned alert is used); a failure changes no alert.
+function applyAcknowledgement(eventId, deviceId, outcome) {
+    const list = alertsModule.list;
+    const index = list && list.deviceId === deviceId ? list.records.findIndex(item => item.id === eventId) : -1;
+    const shown = index >= 0 && list === currentAlertList() && alertsViewActive();
+    if (outcome.ok) {
+        if (index >= 0) {
+            const wasOpen = !list.records[index].acknowledged;
+            list.records[index] = outcome.record;
+            if (wasOpen && list.filters.status === "unacknowledged") list.leftFilter += 1;
+        }
+        const summary = alertsModule.summary;
+        if (summary && summary.deviceId === deviceId) summary.acksSince += 1;
+        alertsModule.ackResults.set(eventId, { deviceId, kind: outcome.already ? "already" : "done" });
+        const when = formatRecordTime(outcome.record.acknowledgedAt);
+        showNotification(outcome.already
+            ? `Alert #${eventId} (${deviceId}) had already been acknowledged at ${when}; nothing was changed.`
+            : `Alert #${eventId} (${deviceId}) acknowledged at ${when}.`, "success");
+    } else {
+        alertsModule.ackResults.set(eventId, { deviceId, kind: "failed", message: outcome.message });
+        if (!shown) showNotification(`Alert #${eventId} (${deviceId}) was not acknowledged: ${outcome.message}`, "error");
+    }
+    renderAlertsData();
+}
+
+// ---------- Events ----------
+
+function onAlertsListClick(event) {
+    const button = event.target.closest(".al-ack");
+    if (!button || button.disabled) return;
+    acknowledgeAlert(Number(button.dataset.eventId));
+}
+
+function readAlertFilters() {
+    const checked = name => {
+        const input = document.querySelector(`#alertsFilters input[name="${name}"]:checked`);
+        return input ? input.value : "all";
+    };
+    const appliance = checked("alertsAppliance");
+    const status = checked("alertsStatusFilter");
+    return {
+        appliance: ["all", ...ALERT_APPLIANCES].includes(appliance) ? appliance : "all",
+        status: ["all", "unacknowledged", "acknowledged"].includes(status) ? status : "all"
+    };
+}
+
+// A new filter hides the old filter's rows at once and asks the backend
+// for the first page of the new one; the counts stay (they do not depend
+// on the filter).
+function onAlertsFilterChange() {
+    const filters = readAlertFilters();
+    if (alertFilterKey(filters) === alertFilterKey(alertsModule.filters)) return;
+    alertsModule.filters = filters;
+    cancelAlertsPage();
+    alertsModule.list = null;
+    alertsModule.listError = null;
+    alertsModule.pageError = null;
+    if (!energyAnalytics.selectedDeviceId) {
+        renderAlertsData();
+        return;
+    }
+    const needSummary = !currentAlertSummary() || currentAlertSummary().outdated;
+    renderAlertsData();
+    loadAlerts(!energyAnalytics.devices, false, needSummary);
+}
+
+// Runs after every view change (the navigation listener runs first).
+function onAlertsViewChange() {
+    if (!alertsViewActive()) {
+        if (alertsModule.request || alertsModule.pageRequest) {
+            // Leaving the view stops its loads (never an acknowledgement);
+            // a load that did not finish resumes on return.
+            cancelAlertsRequest();
+            cancelAlertsPage();
+            updateAlertsControls();
+            setAlertsStatus("idle", "Loading stopped when you left this view. It continues when you return.");
+            renderAlertsData();
+        }
+        return;
+    }
+    placeDeviceField("alerts");
+    renderAlertsData();
+    if (alertsModule.request) return;
+    if (!energyAnalytics.devices) {
+        loadAlerts(true);
+    } else if (!energyAnalytics.selectedDeviceId) {
+        setAlertsStatus("empty",
+            "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+    } else {
+        // A failed load is not retried by itself: Refresh does that.
+        const needList = !currentAlertList() && !currentAlertListError();
+        const needSummary = !currentAlertSummary() && !currentAlertSummaryError();
+        if (needList || needSummary) loadAlerts(false, false, !currentAlertSummary());
+    }
+}
+
+// Called by the shared Device field's handler after selectDevice() has
+// discarded the old device's alerts: they go at once, and the new device
+// loads now if this view is shown (otherwise when it is next shown).
+function onAlertsDeviceSelected() {
+    cancelAlertsPage();
+    setAlertsSource(null);
+    if (!alertsViewActive()) setAlertsStatus("idle", ALERT_PLACEHOLDERS.status);
+    renderAlertsData();
+    loadAlerts(false);
+}
+
+function onAlertsRefresh() {
+    if (alertsModule.request) return; // one load at a time
+    loadAlerts(true, true);
+}
+
+const ALERT_PLACEHOLDERS = {};
+
+function initializeAlerts() {
+    ALERT_PLACEHOLDERS.status = document.getElementById("alertsFreshness").textContent.replace(/\s+/g, " ").trim();
+    document.getElementById("alertsRefresh").addEventListener("click", onAlertsRefresh);
+    document.getElementById("alertsMore").addEventListener("click", loadMoreAlerts);
+    document.getElementById("alertsList").addEventListener("click", onAlertsListClick);
+    document.getElementById("alertsFilters").addEventListener("change", onAlertsFilterChange);
+    window.addEventListener("hashchange", onAlertsViewChange);
+    onAlertsViewChange();
+}
+
+
+// 14. INITIALIZE APPLICATION
 
 document.addEventListener("DOMContentLoaded", function () {
 
@@ -4982,6 +6025,7 @@ document.addEventListener("DOMContentLoaded", function () {
     initializeEnergyAnalytics();
     initializeOccupancy();
     initializeAppliances();
+    initializeAlerts();
     renderOccupancyInputs();
     renderEnergyChart();
 

@@ -79,11 +79,10 @@
                     <svg class="icon"><use href="#i-plug"/></svg>
                     <span>Appliances</span>
                 </a>
-                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Anomaly Alerts">
+                <a href="#alerts" class="nav-item" data-view="alerts">
                     <svg class="icon"><use href="#i-alert"/></svg>
                     <span>Anomaly Alerts</span>
-                    <span class="nav-badge">In development</span>
-                </button>
+                </a>
             </nav>
 
             <div class="sidebar-footer">
@@ -943,6 +942,150 @@
 
                 </div>
                 <!-- ============ END APPLIANCES VIEW ============ -->
+
+                <!-- ============ ANOMALY ALERTS VIEW ============ -->
+                <!-- Stored anomaly events only (Task 15F-J): every value below
+                     is a placeholder until the selected device's alerts are
+                     loaded from GET /api/v1/alerts. Acknowledging an alert only
+                     records that it was reviewed; nothing is switched. -->
+                <div class="view" id="alertsView" data-view="alerts" hidden>
+
+                    <section class="analytics-header" aria-labelledby="alertsViewTitle">
+                        <div class="analytics-heading">
+                            <h2 id="alertsViewTitle">Anomaly alerts</h2>
+                            <p>
+                                Fan and LED readings that the anomaly models flagged when they were
+                                stored for the selected device. These are recorded events, not a
+                                live view of the appliances.
+                            </p>
+                        </div>
+                        <!-- The Device field is the shared one (#analyticsDevice),
+                             moved here by app.js while this view is shown. -->
+                        <div class="analytics-toolbar" id="alertsToolbar" role="group" aria-label="Anomaly alerts controls">
+                            <button type="button" class="btn btn--secondary" id="alertsRefresh" data-label="Refresh" disabled>
+                                <svg class="icon icon--line"><use href="#i-refresh"/></svg>
+                                <span class="btn-label">Refresh</span>
+                            </button>
+                        </div>
+                    </section>
+
+                    <div class="analytics-status" id="alertsStatus" data-state="idle">
+                        <div class="analytics-status-main" role="status">
+                            <span class="chip chip--muted" id="alertsSource">Source: not loaded</span>
+                            <span class="analytics-status-text" id="alertsFreshness">
+                                Alerts will appear when a device is selected.
+                            </span>
+                            <span class="analytics-status-updated" id="alertsLastUpdate" hidden></span>
+                        </div>
+                        <span class="analytics-status-note">
+                            <svg class="icon"><use href="#i-lock"/></svg>
+                            Stored events only. Acknowledging records a review; it switches nothing.
+                        </span>
+                    </div>
+
+                    <p class="analytics-outdated" id="alertsOutdated" hidden></p>
+
+                    <section class="kpi-grid al-summary" id="alertsSummary" data-state="empty" aria-labelledby="alertsSummaryTitle">
+                        <h3 class="al-hidden-title" id="alertsSummaryTitle">Stored alert counts for the selected device</h3>
+                        <article class="card kpi" id="alertsCountAll">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Stored alerts</span>
+                                <span class="kpi-icon kpi-icon--slate"><svg class="icon"><use href="#i-database"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="alertsCountAllValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="alertsCountAllMeta">All Fan and LED alerts stored for the device.</p>
+                        </article>
+                        <article class="card kpi" id="alertsCountOpen">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Unacknowledged</span>
+                                <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-alert"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="alertsCountOpenValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="alertsCountOpenMeta">Stored alerts not yet reviewed.</p>
+                        </article>
+                        <article class="card kpi" id="alertsCountFan">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Fan alerts</span>
+                                <span class="kpi-icon kpi-icon--blue"><svg class="icon"><use href="#i-fan"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="alertsCountFanValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="alertsCountFanMeta">Stored for the Fan.</p>
+                        </article>
+                        <article class="card kpi" id="alertsCountLed">
+                            <div class="kpi-head">
+                                <span class="kpi-label">LED alerts</span>
+                                <span class="kpi-icon kpi-icon--teal"><svg class="icon"><use href="#i-bulb"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="alertsCountLedValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="alertsCountLedMeta">Stored for the LED.</p>
+                        </article>
+                    </section>
+                    <p class="al-summary-note" id="alertsSummaryNote" hidden></p>
+
+                    <section class="card module al-list-card" id="alertsListCard" data-state="idle" aria-labelledby="alertsListTitle">
+                        <header class="module-header module-header--wrap">
+                            <span class="module-icon module-icon--amber"><svg class="icon"><use href="#i-alert"/></svg></span>
+                            <div>
+                                <h3 id="alertsListTitle">Recorded alerts</h3>
+                                <p>Newest first, as the backend orders them</p>
+                            </div>
+                        </header>
+
+                        <div class="al-filters" id="alertsFilters">
+                            <fieldset class="al-filter">
+                                <legend>Appliance</legend>
+                                <div class="al-segments">
+                                    <label class="al-segment"><input type="radio" name="alertsAppliance" value="all" checked><span>All</span></label>
+                                    <label class="al-segment"><input type="radio" name="alertsAppliance" value="Fan"><span>Fan</span></label>
+                                    <label class="al-segment"><input type="radio" name="alertsAppliance" value="LED"><span>LED</span></label>
+                                </div>
+                            </fieldset>
+                            <fieldset class="al-filter">
+                                <legend>Status</legend>
+                                <div class="al-segments">
+                                    <label class="al-segment"><input type="radio" name="alertsStatusFilter" value="all" checked><span>All</span></label>
+                                    <label class="al-segment"><input type="radio" name="alertsStatusFilter" value="unacknowledged"><span>Unacknowledged</span></label>
+                                    <label class="al-segment"><input type="radio" name="alertsStatusFilter" value="acknowledged"><span>Acknowledged</span></label>
+                                </div>
+                            </fieldset>
+                        </div>
+                        <p class="al-applied" id="alertsApplied">Showing: all appliances, all statuses.</p>
+
+                        <p class="analytics-outdated" id="alertsListOutdated" hidden></p>
+
+                        <ol class="al-list" id="alertsList" aria-labelledby="alertsListTitle"></ol>
+
+                        <div class="empty-state al-empty" id="alertsEmpty">
+                            <svg class="icon"><use href="#i-alert"/></svg>
+                            <p class="empty-title" id="alertsEmptyTitle">No alerts loaded yet</p>
+                            <p class="empty-text" id="alertsEmptyText">Alerts will appear when a device is selected.</p>
+                        </div>
+
+                        <div class="al-list-foot" id="alertsListFoot" hidden>
+                            <p class="al-count" id="alertsCount"></p>
+                            <button type="button" class="btn btn--secondary" id="alertsMore" data-label="Load more" hidden>
+                                <span class="btn-label">Load more</span>
+                            </button>
+                        </div>
+                        <p class="al-more-error" id="alertsMoreError" role="alert" hidden></p>
+                    </section>
+
+                    <p class="note analytics-footnote" id="alertsNote">
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <span>
+                            Each alert is a stored anomaly event: separate Isolation Forest models for
+                            the Fan and the LED, trained on synthetic appliance data and not validated
+                            against real appliances, scored the reading at or above their stored
+                            threshold. The score is the model's anomaly score, not a probability.
+                            An empty list only means no stored event matches; it does not show that
+                            the appliances are working correctly. Acknowledging an alert records that
+                            it was reviewed; it does not repair, switch or delete anything, and it
+                            cannot be undone here.
+                        </span>
+                    </p>
+
+                </div>
+                <!-- ============ END ANOMALY ALERTS VIEW ============ -->
 
             </main>
 

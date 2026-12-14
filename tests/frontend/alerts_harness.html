@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Anomaly Alerts browser tests</title>
+    <style>
+        body { font: 14px system-ui, sans-serif; margin: 16px; }
+        iframe { width: 1280px; height: 900px; border: 1px solid #ccc; }
+        .fail { color: #b42318; }
+    </style>
+</head>
+<body>
+    <!-- Test only: run by tests/test_alerts_frontend.py. Each scenario
+         loads the real dashboard in an iframe with a fake fetch. -->
+    <h1>Anomaly Alerts browser tests</h1>
+    <ol id="log"></ol>
+    <div id="frames"></div>
+    <script src="alerts_harness.js"></script>
+</body>
+</html>

@@ -272,18 +272,29 @@ def test_appliances_is_an_enabled_link(page):
     assert "is-active" not in _classes(link)
 
 
+def test_alerts_is_an_enabled_link(page):
+    # Added in Task 15F-J.
+    items = [(t, a) for t, a in _nav_items(page) if a.get("data-view") == "alerts"]
+    assert len(items) == 1
+    tag, link = items[0]
+    assert tag == "a" and link["href"] == "#alerts"
+    assert "is-unavailable" not in _classes(link)
+    assert "aria-disabled" not in link
+    assert "is-active" not in _classes(link)
+
+
 def test_only_energy_analytics_and_occupancy_were_enabled(page):
     # Updated in Task 15F-H: Occupancy enabled; Appliances and Anomaly
     # Alerts stay unavailable.
     # Updated in Task 15F-I: Appliances enabled; only Anomaly Alerts stays
     # unavailable.
+    # Updated in Task 15F-J: Anomaly Alerts enabled; no module is left
+    # unavailable.
     views = sorted(a.get("data-view") for _, a in _nav_items(page) if a.get("data-view"))
-    assert views == ["appliances", "energy", "occupancy", "overview"]
+    assert views == ["alerts", "appliances", "energy", "occupancy", "overview"]
 
     unavailable = [(t, a) for t, a in _nav_items(page) if "is-unavailable" in _classes(a)]
-    assert sorted(a["data-module"] for _, a in unavailable) == [
-        "Anomaly Alerts",
-    ]
+    assert sorted(a["data-module"] for _, a in unavailable) == []
     for tag, attrs in unavailable:
         assert tag == "button"
         assert attrs.get("aria-disabled") == "true"
@@ -294,11 +305,12 @@ def test_energy_entry_has_no_in_development_badge(html):
     # Updated in Task 15F-H: the Occupancy entry lost its badge too.
     # Updated in Task 15F-I: and the Appliances entry; only Anomaly Alerts
     # keeps it.
-    for view in ("energy", "occupancy", "appliances"):
+    # Updated in Task 15F-J: and the Anomaly Alerts entry; no badge is left.
+    for view in ("energy", "occupancy", "appliances", "alerts"):
         start = html.index(f'data-view="{view}"')
         entry = html[start:html.index("</a>", start)]
         assert "nav-badge" not in entry
-    assert html.count('<span class="nav-badge">In development</span>') == 1
+    assert html.count('<span class="nav-badge">In development</span>') == 0
 
 
 # ---------------------------------------------------------------
@@ -481,19 +493,33 @@ def _occupancy_section(app_js):
 
 def _appliances_section(app_js):
     # Added in Task 15F-I.
+    # Updated in Task 15F-J: section 13 is now the Anomaly Alerts view.
     start = app_js.index("// 12. APPLIANCES")
-    return app_js[start:app_js.index("// 13. INITIALIZE APPLICATION", start)]
+    return app_js[start:app_js.index("// 13. ANOMALY ALERTS", start)]
+
+
+def _alerts_section(app_js):
+    # Added in Task 15F-J.
+    start = app_js.index("// 13. ANOMALY ALERTS")
+    return app_js[start:app_js.index("// 14. INITIALIZE APPLICATION", start)]
 
 
 def test_app_js_requests_are_unchanged(app_js):
     # Updated in Task 15F-D: one more fetch, the Energy Analytics GET
     # requests (fetchEnergyApi); the health check and the demo POST are
     # unchanged.
-    assert app_js.count("fetch(") == 3
+    # Updated in Task 15F-J: one more fetch, the alert acknowledgement POST,
+    # and only in the Anomaly Alerts section; the demo POST is unchanged.
+    assert app_js.count("fetch(") == 4
     assert "fetch(`${API_BASE_URL}/health`)" in app_js
     assert "fetch(`${API_BASE_URL}${path}`, {" in app_js
     assert "fetch(`${API_BASE_URL}${path}?${query}`, {" in _energy_section(app_js)
-    assert app_js.count('method: "POST"') == 1
+    alerts = _alerts_section(app_js)
+    assert alerts.count("fetch(") == 1
+    assert "fetch(`${API_BASE_URL}/api/v1/alerts/${encodeURIComponent(eventId)}/acknowledge`, {" in alerts
+    assert app_js.count('method: "POST"') == 2
+    assert alerts.count('method: "POST"') == 1
+    assert app_js.replace(alerts, "").count('method: "POST"') == 1
     assert app_js.count('method: "GET"') == 1
     assert app_js.count("postPrediction(") == 4  # definition and three demos
 
@@ -506,21 +532,27 @@ def test_app_js_does_not_call_energy_apis(app_js):
     # and saved device are still used only by the Energy Analytics section.
     # Updated in Task 15F-I: the Appliances section reads history and the
     # energy summary the same way, under the same restrictions.
+    # Updated in Task 15F-J: the Anomaly Alerts section reads alerts the
+    # same way, and is the only one that acknowledges them.
     energy = _energy_section(app_js)
     occupancy = _occupancy_section(app_js)
     appliances = _appliances_section(app_js)
-    outside = app_js.replace(energy, "").replace(occupancy, "").replace(appliances, "")
+    alerts = _alerts_section(app_js)
+    outside = (app_js.replace(energy, "").replace(occupancy, "").replace(appliances, "")
+               .replace(alerts, ""))
     assert "/api/v1/" not in outside
     for name in ("analyticsDevice", "analyticsRefresh", "localStorage"):
         assert name not in outside
         assert name not in occupancy
         assert name not in appliances
+        assert name not in alerts
     for forbidden in ("XMLHttpRequest", "EventSource", "WebSocket", "setInterval",
                       "sendBeacon"):
         assert forbidden not in app_js
     assert "setTimeout" not in energy
     assert "setTimeout" not in occupancy
     assert "setTimeout" not in appliances
+    assert "setTimeout" not in alerts
 
 
 # ---------------------------------------------------------------
@@ -541,12 +573,13 @@ def test_overview_demo_function_is_unchanged(app_js, name):
 
 
 def test_overview_initialisation_is_kept(app_js):
-    # 10 before Task 15F-D, 11 before Task 15F-H, 12 before Task 15F-I
-    start = app_js.index("// 13. INITIALIZE APPLICATION")
+    # 10 before Task 15F-D, 11 before Task 15F-H, 12 before Task 15F-I,
+    # 13 before Task 15F-J
+    start = app_js.index("// 14. INITIALIZE APPLICATION")
     init = app_js[start:]
     for call in ("updateCurrentDate();", "initializeNavigation();",
                  "initializeEnergyAnalytics();", "initializeOccupancy();",
-                 "initializeAppliances();",
+                 "initializeAppliances();", "initializeAlerts();",
                  "renderOccupancyInputs();",
                  "renderEnergyChart();", "checkApiHealth();",
                  'getElementById("runAllButton").addEventListener("click", runAllDemos)'):
