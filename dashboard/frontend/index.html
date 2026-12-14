@@ -37,6 +37,10 @@
         <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16"/><rect x="6" y="11" width="3" height="6" rx="0.8"/><rect x="11" y="7" width="3" height="10" rx="0.8"/><rect x="16" y="13" width="3" height="4" rx="0.8"/></symbol>
         <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/></symbol>
         <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19c0-8 5.5-13.5 14-14-.3 8.7-5.8 14-14 14z"/><path d="M5 19 13 11"/></symbol>
+        <symbol id="i-thermometer" viewBox="0 0 24 24"><path d="M10 13.8V5a2 2 0 0 1 4 0v8.8a4 4 0 1 1-4 0z"/><path d="M12 9.5v6.8"/></symbol>
+        <symbol id="i-droplet" viewBox="0 0 24 24"><path d="M12 3.2c3 3.6 6 7.1 6 10.6a6 6 0 0 1-12 0c0-3.5 3-7 6-10.6z"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/></symbol>
+        <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.5 18.5h9.5a4 4 0 0 0 .4-8 5.5 5.5 0 0 0-10.6 1.3A3.4 3.4 0 0 0 7.5 18.5z"/></symbol>
         <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9.5 3.5h5M10.5 3.5v5.2L5 18.3A1.5 1.5 0 0 0 6.3 20.5h11.4a1.5 1.5 0 0 0 1.3-2.2l-5.5-9.6V3.5"/><path d="M7.6 14.5h8.8"/></symbol>
     </svg>
 
@@ -63,11 +67,10 @@
                 </a>
 
                 <span class="nav-label">Modules</span>
-                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Occupancy">
+                <a href="#occupancy" class="nav-item" data-view="occupancy">
                     <svg class="icon"><use href="#i-person"/></svg>
                     <span>Occupancy</span>
-                    <span class="nav-badge">In development</span>
-                </button>
+                </a>
                 <a href="#energy" class="nav-item" data-view="energy">
                     <svg class="icon"><use href="#i-bolt"/></svg>
                     <span>Energy Analytics</span>
@@ -597,6 +600,189 @@
 
                 </div>
                 <!-- ============ END ENERGY ANALYTICS VIEW ============ -->
+
+                <!-- ============ OCCUPANCY VIEW ============ -->
+                <!-- Recorded results only (Task 15F-H): every value below is a
+                     placeholder until a device's stored readings are loaded.
+                     Nothing here is a live sensor reading. -->
+                <div class="view" id="occupancyView" data-view="occupancy" hidden>
+
+                    <section class="analytics-header" aria-labelledby="occupancyViewTitle">
+                        <div class="analytics-heading">
+                            <h2 id="occupancyViewTitle">Occupancy from stored readings</h2>
+                            <p>
+                                The occupancy model's recorded predictions and the sensor readings
+                                they were made from, for the selected device. These are stored
+                                results, not a live view of the room.
+                            </p>
+                        </div>
+                        <!-- The Device field is the Energy Analytics one
+                             (#analyticsDevice): app.js moves that single
+                             control into whichever of the two views is shown. -->
+                        <div class="analytics-toolbar" id="occupancyToolbar" role="group" aria-label="Occupancy controls">
+                            <button type="button" class="btn btn--secondary" id="occupancyRefresh" data-label="Refresh" disabled>
+                                <svg class="icon icon--line"><use href="#i-refresh"/></svg>
+                                <span class="btn-label">Refresh</span>
+                            </button>
+                        </div>
+                    </section>
+
+                    <div class="analytics-status" id="occupancyStatus" data-state="idle">
+                        <div class="analytics-status-main" role="status">
+                            <span class="chip chip--muted" id="occupancySource">Source: not loaded</span>
+                            <span class="analytics-status-text" id="occupancyFreshness">
+                                Occupancy data will appear when a device is selected.
+                            </span>
+                            <span class="analytics-status-updated" id="occupancyLastUpdate" hidden></span>
+                        </div>
+                        <span class="analytics-status-note">
+                            <svg class="icon"><use href="#i-info"/></svg>
+                            Recorded predictions, not a live room state.
+                        </span>
+                    </div>
+
+                    <p class="analytics-outdated" id="occupancyOutdated" hidden></p>
+
+                    <section class="kpi-grid" id="occupancyKpis" aria-label="Latest recorded occupancy prediction">
+                        <article class="card kpi" id="occKpiStatus" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Latest prediction</span>
+                                <span class="kpi-icon kpi-icon--teal"><svg class="icon"><use href="#i-person"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="occKpiStatusValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="occKpiStatusMeta">Occupied or Unoccupied, as recorded by the model.</p>
+                        </article>
+                        <article class="card kpi" id="occKpiProbability" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Occupied probability</span>
+                                <span class="kpi-icon kpi-icon--blue"><svg class="icon"><use href="#i-chart"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="occKpiProbabilityValue">&mdash;</span><span class="unit" id="occKpiProbabilityUnit">%</span></p>
+                            <p class="kpi-meta" id="occKpiProbabilityMeta">Model probability that the room was occupied.</p>
+                        </article>
+                        <article class="card kpi" id="occKpiRecorded" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Recorded at</span>
+                                <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-clock"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="occKpiRecordedValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="occKpiRecordedMeta">When the backend received the reading.</p>
+                        </article>
+                        <article class="card kpi" id="occKpiSource" data-state="empty">
+                            <div class="kpi-head">
+                                <span class="kpi-label">Data source</span>
+                                <span class="kpi-icon kpi-icon--slate"><svg class="icon"><use href="#i-database"/></svg></span>
+                            </div>
+                            <p class="kpi-value"><span id="occKpiSourceValue">&mdash;</span></p>
+                            <p class="kpi-meta" id="occKpiSourceMeta">Where the stored reading came from.</p>
+                        </article>
+                    </section>
+
+                    <section class="card module" id="occupancyEnvironment" data-state="idle" aria-labelledby="occupancyEnvironmentTitle">
+                        <header class="module-header module-header--wrap">
+                            <span class="module-icon module-icon--amber"><svg class="icon"><use href="#i-thermometer"/></svg></span>
+                            <div>
+                                <h3 id="occupancyEnvironmentTitle">Latest environmental conditions</h3>
+                                <p>The newest stored sensor reading for this device</p>
+                            </div>
+                        </header>
+                        <p class="analytics-outdated" id="occupancyEnvironmentOutdated" hidden></p>
+                        <div class="env-grid" id="occupancyEnvironmentGrid">
+                            <article class="env-metric" id="envTemperature" data-state="empty">
+                                <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-thermometer"/></svg></span>
+                                <div class="env-metric-body">
+                                    <span class="kpi-label">Temperature</span>
+                                    <p class="env-metric-value"><span id="envTemperatureValue">&mdash;</span><span class="unit">&deg;C</span></p>
+                                    <p class="env-metric-note" id="envTemperatureNote">Not loaded</p>
+                                </div>
+                            </article>
+                            <article class="env-metric" id="envHumidity" data-state="empty">
+                                <span class="kpi-icon kpi-icon--blue"><svg class="icon"><use href="#i-droplet"/></svg></span>
+                                <div class="env-metric-body">
+                                    <span class="kpi-label">Relative humidity</span>
+                                    <p class="env-metric-value"><span id="envHumidityValue">&mdash;</span><span class="unit">%</span></p>
+                                    <p class="env-metric-note" id="envHumidityNote">Not loaded</p>
+                                </div>
+                            </article>
+                            <article class="env-metric" id="envLight" data-state="empty">
+                                <span class="kpi-icon kpi-icon--amber"><svg class="icon"><use href="#i-sun"/></svg></span>
+                                <div class="env-metric-body">
+                                    <span class="kpi-label">Light</span>
+                                    <p class="env-metric-value"><span id="envLightValue">&mdash;</span><span class="unit">lux</span></p>
+                                    <p class="env-metric-note" id="envLightNote">Not loaded</p>
+                                </div>
+                            </article>
+                            <article class="env-metric" id="envCo2" data-state="empty">
+                                <span class="kpi-icon kpi-icon--slate"><svg class="icon"><use href="#i-cloud"/></svg></span>
+                                <div class="env-metric-body">
+                                    <span class="kpi-label">CO<sub>2</sub></span>
+                                    <p class="env-metric-value"><span id="envCo2Value">&mdash;</span><span class="unit">ppm</span></p>
+                                    <p class="env-metric-note" id="envCo2Note">Not loaded</p>
+                                </div>
+                            </article>
+                        </div>
+                        <div class="env-status" id="occupancyEnvironmentStatus" role="status">
+                            Environmental values will appear when a device is selected.
+                        </div>
+                        <p class="note">
+                            A stored reading shows only what the backend received at that time. It is
+                            not evidence that any physical sensor is present or reporting now. The
+                            humidity ratio given to the model is calculated by the backend when a
+                            reading arrives and is not stored, so it is not shown here.
+                        </p>
+                    </section>
+
+                    <section class="card module" id="occupancyHistory" data-state="idle" aria-labelledby="occupancyHistoryTitle">
+                        <header class="module-header module-header--wrap">
+                            <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-chart"/></svg></span>
+                            <div>
+                                <h3 id="occupancyHistoryTitle">Occupancy history</h3>
+                                <p>Recorded predictions over up to the last 24 hours (the newest 1,000 records)</p>
+                            </div>
+                        </header>
+                        <p class="analytics-outdated" id="occupancyHistoryOutdated" hidden></p>
+                        <figure class="chart chart--occupancy" id="occupancyHistoryFigure">
+                            <div class="chart-canvas chart-canvas--occupancy" id="occupancyHistoryChart">
+                                <div class="empty-state" id="occupancyHistoryEmpty">
+                                    <svg class="icon"><use href="#i-chart"/></svg>
+                                    <p class="empty-title" id="occupancyHistoryEmptyTitle">No occupancy history yet</p>
+                                    <p class="empty-text" id="occupancyHistoryEmptyText">The timeline will appear when a device is selected and predictions are stored.</p>
+                                </div>
+                            </div>
+                            <div class="chart-legend occupancy-legend" id="occupancyHistoryLegend" hidden>
+                                <span class="legend-item"><span class="legend-box legend-box--occupied"></span>Occupied</span>
+                                <span class="legend-item"><span class="legend-box legend-box--unoccupied"></span>Unoccupied</span>
+                                <span class="legend-item"><span class="legend-box legend-box--none"></span>No record</span>
+                                <span class="legend-item"><span class="legend-swatch legend-swatch--probability"></span>Occupied probability</span>
+                                <span class="legend-item"><span class="legend-swatch legend-swatch--threshold"></span>Decision threshold</span>
+                            </div>
+                            <figcaption class="trend-caption" id="occupancyHistoryCaption" hidden></figcaption>
+                        </figure>
+                        <div class="occupancy-periods" id="occupancyPeriods" hidden>
+                            <div class="occupancy-periods-head">
+                                <h4 id="occupancyPeriodsTitle">Recent periods</h4>
+                                <span class="occupancy-periods-count" id="occupancyPeriodsCount"></span>
+                            </div>
+                            <ol class="period-list" id="occupancyPeriodList" aria-labelledby="occupancyPeriodsTitle"></ol>
+                            <details class="period-more" id="occupancyPeriodsMore" hidden>
+                                <summary id="occupancyPeriodsMoreLabel">Show earlier periods</summary>
+                                <ol class="period-list" id="occupancyPeriodListMore" aria-labelledby="occupancyPeriodsMoreLabel"></ol>
+                            </details>
+                        </div>
+                    </section>
+
+                    <p class="note analytics-footnote" id="occupancyModelNote">
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <span>
+                            Each prediction was made by the trained occupancy model when the reading
+                            arrived, using the decision threshold stored with it. This page only shows
+                            stored results; it does not run the model or control anything, and the
+                            model is not retrained with new readings.
+                        </span>
+                    </p>
+
+                </div>
+                <!-- ============ END OCCUPANCY VIEW ============ -->
 
             </main>
 

@@ -124,11 +124,13 @@ async function checkApiHealth() {
 
 // 3. NAVIGATION
 
-// Views selected by the URL hash: #overview (default) and #energy.
-// Navigation only shows and hides views; it sends no request.
+// Views selected by the URL hash: #overview (default), #energy and
+// #occupancy (Task 15F-H). Navigation only shows and hides views; it sends
+// no request.
 const VIEWS = {
     overview: { title: "Overview", viewId: "overviewView" },
-    energy: { title: "Energy Analytics", viewId: "analyticsView" }
+    energy: { title: "Energy Analytics", viewId: "analyticsView" },
+    occupancy: { title: "Occupancy", viewId: "occupancyView" }
 };
 const DEFAULT_VIEW = "overview";
 const DOCUMENT_TITLE = document.title;
@@ -1514,12 +1516,47 @@ function renderDeviceOptions() {
     select.replaceChildren(...options);
 }
 
-function updateEnergyControls() {
-    const request = energyAnalytics.request;
-    const discovering = Boolean(request) && request.kind === "devices";
-    setButtonBusy(document.getElementById("analyticsRefresh"), Boolean(request), "Loading...");
+// ---------- The shared device selection (Task 15F-H) ----------
+//
+// The dashboard has one Device field (#analyticsDevice) and one selected
+// device (energyAnalytics.selectedDeviceId, saved as in Task 15F-D). The
+// Energy Analytics and Occupancy views both use it: the field is moved
+// into the toolbar of whichever of the two views is shown, so there is
+// never a second selector to keep in step.
+const DEVICE_FIELD_TOOLBARS = { energy: "analyticsToolbar", occupancy: "occupancyToolbar" };
+
+function placeDeviceField(viewName) {
+    const toolbar = document.getElementById(DEVICE_FIELD_TOOLBARS[viewName]);
+    const field = document.querySelector('label[for="analyticsDevice"]');
+    if (toolbar && field && field.parentElement !== toolbar) toolbar.prepend(field);
+}
+
+// Disabled while either view is reloading the device list, or when there
+// is no device to choose. Only the shown view can have a request: each
+// view cancels its own requests when it is left.
+function updateDeviceSelect() {
+    const discovering = [energyAnalytics.request, occupancyModule.request]
+        .some(request => Boolean(request) && request.kind === "devices");
     document.getElementById("analyticsDevice").disabled =
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
+}
+
+// A new device discards every loaded result of the old one in both views,
+// so neither can show another device's data; each view loads the new
+// device when it is shown.
+function selectDevice(deviceId) {
+    energyAnalytics.selectedDeviceId = deviceId;
+    clearLoadedEnergy();
+    clearLoadedOccupancy();
+    energyAnalytics.needsRefresh = false;
+    occupancyModule.needsRefresh = false;
+    saveEnergyDevice(deviceId);
+}
+
+function updateEnergyControls() {
+    const request = energyAnalytics.request;
+    setButtonBusy(document.getElementById("analyticsRefresh"), Boolean(request), "Loading...");
+    updateDeviceSelect();
     // A full load already runs the simulation at the chosen length.
     document.getElementById("analyticsSavingsDuration").disabled =
         Boolean(request) || !energyAnalytics.selectedDeviceId;
@@ -2744,7 +2781,10 @@ function applyDeviceList(list) {
     }
     if (list.hasMore) notes.push(`Showing the first ${DEVICE_LIST_LIMIT} devices.`);
 
-    if (selected !== current) clearLoadedEnergy();
+    if (selected !== current) {
+        clearLoadedEnergy();
+        clearLoadedOccupancy();
+    }
     energyAnalytics.devices = list.devices;
     energyAnalytics.selectedDeviceId = selected;
     renderDeviceOptions();
@@ -2976,6 +3016,7 @@ function onEnergyViewChange() {
         }
         return;
     }
+    placeDeviceField("energy");
     // A chart received while the view was hidden is drawn now that it has a size.
     renderEnergyHistory();
     if (energyAnalytics.request || energyAnalytics.needsRefresh) return;
@@ -2993,12 +3034,11 @@ function onEnergyDeviceChange(event) {
     const deviceId = event.target.value;
     const known = (energyAnalytics.devices || []).some(device => device.device_id === deviceId);
     if (!known || deviceId === energyAnalytics.selectedDeviceId) return;
-    energyAnalytics.selectedDeviceId = deviceId;
-    clearLoadedEnergy();
+    selectDevice(deviceId);
     renderLastEnergyUpdate();
-    saveEnergyDevice(deviceId);
     renderEnergyData();
     loadEnergyAnalytics(false);
+    onOccupancyDeviceSelected();
 }
 
 function onEnergyRefresh() {
@@ -3022,13 +3062,1031 @@ function initializeEnergyAnalytics() {
 }
 
 
-// 11. INITIALIZE APPLICATION
+// 11. OCCUPANCY: STORED PREDICTIONS AND SENSOR READINGS
+//
+// Task 15F-H. GET requests only, to the backend's read-only history
+// endpoints (they answer only on this computer), for the device selected in
+// either view: the device list and the selection are shared with Energy
+// Analytics. Requests start when the Occupancy view is shown, when the
+// device changes and when Refresh is pressed; there is no polling. Every
+// response is checked against backend/api/history_schemas.py and kept in
+// memory only.
+//
+// Everything shown is a stored result. The latest prediction is the newest
+// stored record, not the room's state now; its age is measured against the
+// backend's own end_time (the time it answered), not the browser's clock.
+// Nothing here runs the model or applies a threshold: status, probability
+// and threshold come from each record as the backend stored them.
+
+// The backend's largest page: the newest 1,000 predictions, newest first.
+const OCCUPANCY_HISTORY_LIMIT = 1000;
+// The newest sensor reading only.
+const ENVIRONMENT_LIMIT = 1;
+// The chart covers at most the last 24 hours of those records, and at
+// least 10 minutes, so that a few records do not fill its width.
+const OCCUPANCY_WINDOW_MS = 24 * HOUR_MS;
+const OCCUPANCY_MIN_SPAN_MS = 10 * 60 * 1000;
+// A record counts as recent when it is at most 60 s older than the
+// backend's answer: the backend's maximum gap between readings
+// (energy_calculation.DEFAULT_MAX_GAP_SECONDS), the age the Energy
+// Analytics figures accept. The chart draws a record until the next one
+// for at most the same 60 s; a longer gap is shown as "no record", never
+// as unoccupied, and nothing is interpolated.
+const OCCUPANCY_RECENT_SECONDS = 60;
+const OCCUPANCY_HOLD_MS = OCCUPANCY_RECENT_SECONDS * 1000;
+const OCCUPANCY_STATUSES = ["Occupied", "Unoccupied"];
+// Periods listed at once; earlier ones are in a "Show earlier" disclosure.
+const OCCUPANCY_PERIODS_SHOWN = 8;
+const OCCUPANCY_SVG_ID = "occupancyHistorySvg";
+const OCCUPANCY_SOURCES = {
+    simulated: { name: "Simulated", note: "Software simulator: not a hardware measurement." },
+    esp32: { name: "ESP32", note: "Labelled ESP32 by the backend (sent with the device key)." },
+    dataset: { name: "Dataset", note: "Replayed from a dataset, not a live measurement." }
+};
+// Limits from the database schema (backend/database.py); a value outside
+// them is not a stored reading.
+const ENVIRONMENT_FIELDS = [
+    { key: "temperature", id: "envTemperature", low: -273.15, high: Infinity, note: "Air temperature" },
+    { key: "humidity", id: "envHumidity", low: 0, high: 100, note: "Relative humidity" },
+    { key: "light", id: "envLight", low: 0, high: Infinity, note: "Illuminance" },
+    { key: "co2", id: "envCo2", low: 0, high: Infinity, note: "Carbon dioxide" }
+];
+const OCCUPANCY_KPI_IDS = ["occKpiStatus", "occKpiProbability", "occKpiRecorded", "occKpiSource"];
+const OCCUPANCY_PLACEHOLDERS = {};
+const DASH_TEXT = "\u2014";
+
+const occupancyModule = {
+    loadedDeviceId: null,   // device whose occupancy data last loaded completely
+    lastSuccessAt: null,    // when this page received that data (browser clock)
+    history: null,          // { deviceId, body, view, receivedAt, outdated }
+    historyError: null,     // { deviceId, message }
+    environment: null,      // { deviceId, body, reading, receivedAt, outdated }
+    environmentError: null, // { deviceId, message }
+    needsRefresh: false,    // the last load failed: wait for Refresh
+    request: null           // the load in progress, if any
+};
+
+// ---------- Response checks ----------
+
+function isHistoryEnvelope(body, deviceId) {
+    return isPlainObject(body) && body.success === true && body.device_id === deviceId
+        && isPlainObject(body.filters)
+        && isOptional(body.filters.start_time, isText)
+        && isText(body.filters.end_time) && UTC_STAMP.test(body.filters.end_time)
+        && isPagination(body.pagination) && Array.isArray(body.items)
+        && body.pagination.returned === body.items.length
+        && body.pagination.total >= body.items.length;
+}
+
+function isStoredTime(value) {
+    return isText(value) && UTC_STAMP.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+function validateOccupancyHistory(body, deviceId) {
+    return isHistoryEnvelope(body, deviceId) && body.items.length <= OCCUPANCY_HISTORY_LIMIT;
+}
+
+function validateEnvironmentHistory(body, deviceId) {
+    return isHistoryEnvelope(body, deviceId) && body.items.length <= ENVIRONMENT_LIMIT
+        && body.items.every(item => readEnvironmentReading(item) !== null);
+}
+
+// One stored prediction, or null when it cannot be placed in time or read.
+// A missing probability or threshold stays missing (null), never 0. A
+// status that contradicts its own probability and threshold breaks the
+// database's rule (occupied exactly when probability >= threshold), so
+// such a record is not shown.
+function readOccupancyRecord(item) {
+    if (!isPlainObject(item) || !isCount(item.reading_id) || !isStoredTime(item.received_at)
+        || !OCCUPANCY_STATUSES.includes(item.status) || !isKnownSource(item.source)) {
+        return null;
+    }
+    const probability = item.probability === undefined ? null : item.probability;
+    const threshold = item.threshold === undefined ? null : item.threshold;
+    if (!isOptional(probability, isProbability) || !isOptional(threshold, isProbability)) return null;
+    if (probability !== null && threshold !== null
+        && (probability >= threshold) !== (item.status === "Occupied")) {
+        return null;
+    }
+    return {
+        id: item.reading_id,
+        time: Date.parse(item.received_at),
+        status: item.status,
+        probability,
+        threshold,
+        source: item.source
+    };
+}
+
+// The newest stored sensor reading, or null when it is not a valid one.
+// A missing or null value stays missing, never 0.
+function readEnvironmentReading(item) {
+    if (!isPlainObject(item) || !isCount(item.reading_id) || !isStoredTime(item.received_at)
+        || !isKnownSource(item.source)
+        || !(item.device_timestamp === undefined || isOptional(item.device_timestamp, isTimestamp))) {
+        return null;
+    }
+    const values = {};
+    for (const field of ENVIRONMENT_FIELDS) {
+        const value = item[field.key];
+        if (value === undefined || value === null) {
+            values[field.key] = value === undefined ? "absent" : null;
+        } else if (isFiniteNumber(value) && value >= field.low && value <= field.high) {
+            values[field.key] = value;
+        } else {
+            return null;
+        }
+    }
+    return {
+        id: item.reading_id,
+        time: Date.parse(item.received_at),
+        source: item.source,
+        deviceTime: isText(item.device_timestamp) ? Date.parse(item.device_timestamp) : null,
+        values
+    };
+}
+
+// Everything the overview and the chart need from one history response.
+function buildOccupancyView(body) {
+    const end = Date.parse(body.filters.end_time);
+    const seen = new Set();
+    const records = [];
+    let unreadable = 0;
+    let repeated = 0;
+    body.items.forEach(item => {
+        const record = readOccupancyRecord(item);
+        if (!record) {
+            unreadable += 1;
+        } else if (seen.has(record.id)) {
+            repeated += 1;       // the same reading twice: kept once
+        } else {
+            seen.add(record.id);
+            records.push(record);
+        }
+    });
+    // Oldest first. Equal times keep the backend's order (reading id), so
+    // the newest record is the one the backend lists first.
+    records.sort((a, b) => a.time - b.time || a.id - b.id);
+    const inWindow = records.filter(record => record.time >= end - OCCUPANCY_WINDOW_MS && record.time <= end);
+    return {
+        end,
+        records,
+        inWindow,
+        latest: records.length > 0 ? records[records.length - 1] : null,
+        newestUnreadable: body.items.length > 0 && readOccupancyRecord(body.items[0]) === null,
+        unreadable,
+        repeated,
+        returned: body.pagination.returned,
+        total: body.pagination.total,
+        hasMore: body.pagination.has_more
+    };
+}
+
+// ---------- Requests ----------
+
+function occupancyViewActive() {
+    const view = document.getElementById("occupancyView");
+    return Boolean(view) && !view.hidden;
+}
+
+// Only the device and a page size are sent; no time filter, so the
+// backend answers up to the time of the request.
+async function loadDeviceOccupancy(deviceId, signal) {
+    const requests = {
+        history: ["/api/v1/history/occupancy", { device_id: deviceId, limit: OCCUPANCY_HISTORY_LIMIT }, validateOccupancyHistory],
+        environment: ["/api/v1/history/environment", { device_id: deviceId, limit: ENVIRONMENT_LIMIT }, validateEnvironmentHistory]
+    };
+    const names = Object.keys(requests);
+    const settled = await Promise.allSettled(names.map(async name => {
+        const [path, params, validate] = requests[name];
+        const body = await fetchEnergyApi(path, params, signal);
+        if (!validate(body, deviceId)) throw new EnergyRequestError("malformed");
+        return body;
+    }));
+    const data = {};
+    const failures = [];
+    settled.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+            data[names[index]] = result.value;
+        } else if (isAbortError(result.reason)) {
+            throw result.reason;
+        } else {
+            failures.push({ name: names[index], error: result.reason });
+        }
+    });
+    return { data, failures };
+}
+
+function describeOccupancyError(error, deviceId) {
+    if (error && error.kind === "access_denied") {
+        return "Access denied (HTTP 403): the history endpoints answer only on the computer running the backend.";
+    }
+    return describeEnergyError(error, deviceId);
+}
+
+function describeOccupancyFailures(failures, deviceId) {
+    const labels = { history: "occupancy history", environment: "environment reading" };
+    const kinds = new Set(failures.map(failure => failure.error.kind));
+    if (failures.length === Object.keys(labels).length && kinds.size === 1) {
+        return describeOccupancyError(failures[0].error, deviceId);
+    }
+    const parts = failures.map(failure => `${labels[failure.name]} (${shortEnergyError(failure.error)})`);
+    return `Could not load ${parts.join("; ")}. Use Refresh to try again.`;
+}
+
+// ---------- Formatting ----------
+
+function formatRecordTime(ms) {
+    return new Date(ms).toLocaleString("en-GB", {
+        day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit"
+    });
+}
+
+function formatRecordDate(ms) {
+    return new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+}
+
+function formatRecordClock(ms) {
+    return new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatRecordAge(seconds) {
+    const whole = Math.max(0, Math.round(seconds));
+    return whole < 60 ? `${whole} s` : formatAge(whole);
+}
+
+function recordAgeSeconds(time, end) {
+    return Math.max(0, (end - time) / 1000);
+}
+
+function isRecent(time, end) {
+    return recordAgeSeconds(time, end) <= OCCUPANCY_RECENT_SECONDS;
+}
+
+function formatOccupancyProbability(probability) {
+    return formatCoverage(probability * 100);
+}
+
+function describePeriodLength(ms) {
+    const seconds = Math.round(ms / 1000);
+    return seconds < 3600 ? formatEvidenceTime(seconds) : formatDuration(seconds);
+}
+
+function freshnessBadge(recent) {
+    return makeElement("span", `fresh-badge fresh-badge--${recent ? "recent" : "stale"}`, recent ? "Recent" : "Stale");
+}
+
+// ---------- Status, controls and the latest prediction ----------
+
+function setOccupancyStatus(state, message) {
+    document.getElementById("occupancyStatus").dataset.state = state;
+    document.getElementById("occupancyFreshness").textContent = message;
+}
+
+function setOccupancySource(source) {
+    const chip = document.getElementById("occupancySource");
+    if (source === undefined || source === null) {
+        chip.className = "chip chip--muted";
+        chip.textContent = source === null ? "Source: no readings" : "Source: not loaded";
+        return;
+    }
+    chip.className = source === "esp32" ? "chip chip--accent" : "chip chip--demo";
+    chip.textContent = `Source: ${ENERGY_SOURCE_LABELS[source]}`;
+}
+
+function renderLastOccupancyUpdate() {
+    const element = document.getElementById("occupancyLastUpdate");
+    const current = occupancyModule.lastSuccessAt
+        && occupancyModule.loadedDeviceId === energyAnalytics.selectedDeviceId;
+    element.hidden = !current;
+    element.textContent = current
+        ? `Last successful update: ${formatClock(occupancyModule.lastSuccessAt)} (time this page received the data)`
+        : "";
+}
+
+function updateOccupancyControls() {
+    setButtonBusy(document.getElementById("occupancyRefresh"), Boolean(occupancyModule.request), "Loading...");
+    updateDeviceSelect();
+}
+
+function currentOccupancy() {
+    const shown = occupancyModule.history;
+    return shown && shown.deviceId === energyAnalytics.selectedDeviceId ? shown : null;
+}
+
+function currentEnvironment() {
+    const shown = occupancyModule.environment;
+    return shown && shown.deviceId === energyAnalytics.selectedDeviceId ? shown : null;
+}
+
+function setOccupancyKpi(id, state, value, unit, meta, badge) {
+    setKpi(id, state, value, unit, meta);
+    if (badge) document.getElementById(`${id}Meta`).prepend(badge, " ");
+}
+
+function setOccupancyKpisEmpty(state, meta) {
+    OCCUPANCY_KPI_IDS.forEach(id => {
+        setOccupancyKpi(id, state, DASH_TEXT, "", meta === undefined ? OCCUPANCY_PLACEHOLDERS[id] : meta);
+        delete document.getElementById(id).dataset.status;
+    });
+}
+
+function renderOccupancyKpis() {
+    const selected = energyAnalytics.selectedDeviceId;
+    const current = currentOccupancy();
+    const grid = document.getElementById("occupancyKpis");
+    const outdated = document.getElementById("occupancyOutdated");
+    const isOutdated = Boolean(current && current.outdated);
+    outdated.hidden = !isOutdated;
+    outdated.textContent = isOutdated
+        ? `Out of date: this prediction was received at ${formatClock(current.receivedAt)} and could not be refreshed.`
+        : "";
+    if (isOutdated) grid.dataset.outdated = "true";
+    else delete grid.dataset.outdated;
+
+    if (!current) {
+        const failure = occupancyModule.historyError;
+        if (occupancyModule.request && occupancyModule.request.kind === "occupancy") {
+            setOccupancyKpisEmpty("loading", "Loading...");
+        } else if (failure && failure.deviceId === selected) {
+            setOccupancyKpisEmpty("unavailable", "Not available: the occupancy history could not be loaded.");
+        } else {
+            setOccupancyKpisEmpty("empty");
+        }
+        return;
+    }
+
+    const view = current.view;
+    const latest = view.latest;
+    if (!latest) {
+        setOccupancyKpisEmpty("empty", view.total === 0
+            ? "No predictions are stored for this device."
+            : "The stored records could not be read.");
+        return;
+    }
+    const recent = isRecent(latest.time, view.end);
+    const age = formatRecordAge(recordAgeSeconds(latest.time, view.end));
+    const status = document.getElementById("occKpiStatus");
+    const unreadNote = view.newestUnreadable
+        ? " The newest stored record was incomplete; this is the newest complete one."
+        : "";
+    setOccupancyKpi("occKpiStatus", "ready", latest.status, "", (recent
+        ? `Recorded ${age} before the request.`
+        : `Recorded ${age} before the request: not the room's current state.`) + unreadNote, freshnessBadge(recent));
+    status.dataset.status = latest.status.toLowerCase();
+
+    if (latest.probability === null) {
+        setOccupancyKpi("occKpiProbability", "unavailable", DASH_TEXT, "",
+            "Not recorded with this prediction.");
+    } else {
+        setOccupancyKpi("occKpiProbability", "ready", formatOccupancyProbability(latest.probability), "%",
+            latest.threshold === null
+                ? "Decision threshold not recorded with this prediction."
+                : `Occupied at or above ${formatOccupancyProbability(latest.threshold)} % (this record's threshold).`);
+    }
+    setOccupancyKpi("occKpiRecorded", recent ? "ready" : "partial", formatRecordClock(latest.time), "",
+        `${formatRecordDate(latest.time)}, ${age} before the request.`, freshnessBadge(recent));
+    const source = OCCUPANCY_SOURCES[latest.source];
+    setOccupancyKpi("occKpiSource", "ready", source.name, "", source.note);
+}
+
+// ---------- Environmental conditions ----------
+
+function setEnvironmentMetrics(state, note) {
+    ENVIRONMENT_FIELDS.forEach(field => {
+        document.getElementById(field.id).dataset.state = state;
+        document.getElementById(`${field.id}Value`).textContent = DASH_TEXT;
+        document.getElementById(`${field.id}Note`).textContent = note;
+    });
+}
+
+function renderEnvironment() {
+    const selected = energyAnalytics.selectedDeviceId;
+    const current = currentEnvironment();
+    const section = document.getElementById("occupancyEnvironment");
+    const statusLine = document.getElementById("occupancyEnvironmentStatus");
+    const outdated = document.getElementById("occupancyEnvironmentOutdated");
+    const isOutdated = Boolean(current && current.outdated);
+    outdated.hidden = !isOutdated;
+    outdated.textContent = isOutdated
+        ? `Out of date: this reading was received at ${formatClock(current.receivedAt)} and could not be refreshed.`
+        : "";
+    if (isOutdated) section.dataset.outdated = "true";
+    else delete section.dataset.outdated;
+    section.removeAttribute("aria-busy");
+
+    if (!current) {
+        const failure = occupancyModule.environmentError;
+        if (occupancyModule.request && occupancyModule.request.kind === "occupancy") {
+            section.dataset.state = "loading";
+            section.setAttribute("aria-busy", "true");
+            setEnvironmentMetrics("loading", "Loading...");
+            statusLine.textContent = `Loading the newest stored reading for ${selected}...`;
+        } else if (failure && failure.deviceId === selected) {
+            section.dataset.state = "error";
+            setEnvironmentMetrics("empty", "Not available");
+            statusLine.textContent = failure.message;
+        } else {
+            section.dataset.state = "idle";
+            setEnvironmentMetrics("empty", "Not loaded");
+            statusLine.textContent = OCCUPANCY_PLACEHOLDERS.environment;
+        }
+        return;
+    }
+
+    const reading = current.reading;
+    if (!reading) {
+        section.dataset.state = "empty";
+        setEnvironmentMetrics("empty", "No reading stored");
+        statusLine.textContent = `No sensor readings are stored for ${selected}.`;
+        return;
+    }
+    section.dataset.state = "ready";
+    ENVIRONMENT_FIELDS.forEach(field => {
+        const value = reading.values[field.key];
+        const metric = document.getElementById(field.id);
+        const missing = value === null || value === "absent";
+        metric.dataset.state = missing ? "missing" : "ready";
+        document.getElementById(`${field.id}Value`).textContent = missing ? DASH_TEXT : formatNumber(value, 1);
+        document.getElementById(`${field.id}Note`).textContent = missing
+            ? (value === null ? "Not recorded in this reading" : "Not included in the response")
+            : field.note;
+    });
+
+    const end = Date.parse(current.body.filters.end_time);
+    const recent = isRecent(reading.time, end);
+    const source = OCCUPANCY_SOURCES[reading.source];
+    const parts = [
+        `Recorded ${formatRecordTime(reading.time)}, ${formatRecordAge(recordAgeSeconds(reading.time, end))} before the request.`,
+        `Source: ${source.name}. ${source.note}`,
+        reading.deviceTime === null
+            ? "Device clock: not reported."
+            : `Device clock: ${formatRecordTime(reading.deviceTime)}.`
+    ];
+    const occupancy = currentOccupancy();
+    const latest = occupancy && occupancy.view.latest;
+    if (latest && latest.time !== reading.time) {
+        parts.push(`This reading and the latest prediction (${formatRecordTime(latest.time)}) have different times.`);
+    }
+    statusLine.replaceChildren(freshnessBadge(recent), ` ${parts.join(" ")}`);
+}
+
+// ---------- History chart ----------
+//
+// Each record is drawn from its own time until the next record, for at
+// most OCCUPANCY_HOLD_MS; time not covered by any record is "no record".
+// Records at the same time: the later one (by reading id) holds, the
+// earlier one has no width. Nothing is interpolated or averaged.
+
+function occupancySegments(records, end) {
+    return records.map((record, index) => {
+        const next = records[index + 1];
+        const limit = next ? next.time : end;
+        return { record, from: record.time, to: Math.max(record.time, Math.min(limit, record.time + OCCUPANCY_HOLD_MS)) };
+    });
+}
+
+// Periods of one status and one source without a gap, newest first,
+// with the gaps between them.
+function occupancyPeriods(segments, start, end) {
+    const periods = [];
+    let cursor = start;
+    segments.forEach(segment => {
+        if (segment.to <= segment.from) return;
+        if (segment.from > cursor) periods.push({ kind: "none", from: cursor, to: segment.from });
+        const last = periods[periods.length - 1];
+        if (last && last.kind === segment.record.status && last.source === segment.record.source
+            && last.to === segment.from) {
+            last.to = segment.to;
+            last.records += 1;
+        } else {
+            periods.push({ kind: segment.record.status, source: segment.record.source,
+                from: segment.from, to: segment.to, records: 1 });
+        }
+        cursor = Math.max(cursor, segment.to);
+    });
+    if (end > cursor) periods.push({ kind: "none", from: cursor, to: end });
+    return periods.reverse();
+}
+
+// Labels at whole local minutes or hours, far enough apart not to overlap.
+function occupancyTimeLabels(start, end, width) {
+    const minute = 60 * 1000;
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720].map(m => m * minute);
+    const step = steps.find(s => (width * s) / (end - start) >= 64) || 24 * HOUR_MS;
+    const offset = -new Date(start).getTimezoneOffset() * minute;
+    const labels = [];
+    for (let at = Math.ceil((start + offset) / step) * step - offset; at <= end; at += step) {
+        const date = new Date(at);
+        const midnight = date.getHours() === 0 && date.getMinutes() === 0;
+        labels.push({ at, text: midnight ? localDay(at) : localTime(at) });
+    }
+    return labels;
+}
+
+function drawOccupancyChart(canvas, shown) {
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return false; // hidden view: drawn when shown
+
+    const view = shown.view;
+    const records = view.inWindow;
+    const end = view.end;
+    const start = Math.min(Math.max(end - OCCUPANCY_WINDOW_MS, records[0].time), end - OCCUPANCY_MIN_SPAN_MS);
+    const segments = occupancySegments(records, end);
+    const latest = records[records.length - 1];
+
+    const pad = { left: 46, right: 12, top: 14, bottom: 58 };
+    const innerWidth = Math.max(width - pad.left - pad.right, 10);
+    const innerHeight = Math.max(height - pad.top - pad.bottom, 10);
+    const base = pad.top + innerHeight;
+    const bandY = base + 10;
+    const x = ms => pad.left + ((ms - start) / (end - start)) * innerWidth;
+    const y = probability => base - probability * innerHeight;
+
+    const occupied = records.filter(record => record.status === "Occupied").length;
+    const gaps = occupancyPeriods(segments, start, end).filter(period => period.kind === "none").length;
+    const titleText = `Recorded occupancy predictions, ${formatStoredTime(new Date(start).toISOString())} to ${formatStoredTime(new Date(end).toISOString())}`;
+    const descText = `${records.length} recorded ${records.length === 1 ? "prediction" : "predictions"}: `
+        + `${occupied} occupied and ${records.length - occupied} unoccupied. `
+        + `${gaps} ${gaps === 1 ? "stretch has" : "stretches have"} no record. `
+        + "The line is the occupied probability; the band below shows each recorded status. "
+        + "The periods are also listed below the chart.";
+
+    const svg = svgElement("svg", {
+        id: OCCUPANCY_SVG_ID, width, height, viewBox: `0 0 ${width} ${height}`,
+        role: "img", "aria-labelledby": "occupancySvgTitle", "aria-describedby": "occupancySvgDesc"
+    });
+    svg.append(
+        svgElement("title", { id: "occupancySvgTitle" }, titleText),
+        svgElement("desc", { id: "occupancySvgDesc" }, descText)
+    );
+    const defs = svgElement("defs", {});
+    const pattern = svgElement("pattern", {
+        id: "occupancyHatch", width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"
+    });
+    pattern.appendChild(svgElement("line", { class: "trend-hatch-line", x1: 0, y1: 0, x2: 0, y2: 6 }));
+    defs.appendChild(pattern);
+    svg.appendChild(defs);
+
+    // Probability axis
+    [0, 0.25, 0.5, 0.75, 1].forEach(tick => {
+        svg.appendChild(svgElement("line", { class: "chart-grid", x1: pad.left, x2: pad.left + innerWidth, y1: y(tick), y2: y(tick) }));
+        svg.appendChild(svgElement("text", { x: pad.left - 8, y: y(tick) + 4, "text-anchor": "end" }, `${tick * 100} %`));
+    });
+
+    // Decision threshold of the latest record (each record keeps its own).
+    if (latest.threshold !== null) {
+        const ty = y(latest.threshold);
+        svg.appendChild(svgElement("line", { class: "occ-threshold", x1: pad.left, x2: pad.left + innerWidth, y1: ty, y2: ty }));
+    }
+
+    // Status band: one rectangle per record, hatched where there is none.
+    svg.appendChild(svgElement("text", { class: "occ-row-label", x: pad.left - 8, y: bandY + 9, "text-anchor": "end" }, "State"));
+    const band = svgElement("g", { class: "occ-band" });
+    band.appendChild(svgElement("rect", { class: "occ-band--none", x: pad.left, y: bandY, width: innerWidth, height: 12, rx: 2 }));
+    segments.forEach(segment => {
+        if (segment.to <= segment.from) return;
+        band.appendChild(svgElement("rect", {
+            class: `occ-band--${segment.record.status.toLowerCase()}`,
+            "data-source": segment.record.source,
+            x: x(segment.from), y: bandY, width: Math.max(x(segment.to) - x(segment.from), 1), height: 12
+        }));
+    });
+    svg.appendChild(band);
+
+    // Probability: each record's value held until the next one (at most
+    // OCCUPANCY_HOLD_MS); broken where there is no record or no value.
+    let path = "";
+    let pen = null;
+    segments.forEach(segment => {
+        const probability = segment.record.probability;
+        if (probability === null) {
+            pen = null;
+            return;
+        }
+        const x0 = x(segment.from);
+        const x1 = Math.max(x(segment.to), x0 + 1);
+        const py = y(probability);
+        path += pen !== null && pen === segment.from ? ` V${py.toFixed(1)}` : ` M${x0.toFixed(1)} ${py.toFixed(1)}`;
+        path += ` H${x1.toFixed(1)}`;
+        pen = segment.to;
+    });
+    if (path) svg.appendChild(svgElement("path", { class: "occ-line", d: path.trim() }));
+    if (records.length <= 60) {
+        records.filter(record => record.probability !== null).forEach(record => {
+            svg.appendChild(svgElement("circle", { class: "occ-point", cx: x(record.time), cy: y(record.probability), r: 2.5 }));
+        });
+    }
+    svg.appendChild(svgElement("line", { class: "occ-axis", x1: pad.left, x2: pad.left + innerWidth, y1: base, y2: base }));
+
+    occupancyTimeLabels(start, end, innerWidth).forEach(label => {
+        const lx = x(label.at);
+        const anchor = lx < pad.left + 18 ? "start" : (lx > pad.left + innerWidth - 18 ? "end" : "middle");
+        svg.appendChild(svgElement("line", { class: "occ-tick", x1: lx, x2: lx, y1: bandY + 12, y2: bandY + 16 }));
+        svg.appendChild(svgElement("text", { x: lx, y: bandY + 30, "text-anchor": anchor }, label.text));
+    });
+
+    const old = document.getElementById(OCCUPANCY_SVG_ID);
+    if (old) old.remove();
+    canvas.appendChild(svg);
+    shown.start = start;
+    shown.segments = segments;
+    return true;
+}
+
+function setOccupancyHistoryEmpty(state, title, text) {
+    document.getElementById("occupancyHistory").dataset.state = state;
+    const old = document.getElementById(OCCUPANCY_SVG_ID);
+    if (old) old.remove();
+    document.getElementById("occupancyHistoryEmpty").hidden = false;
+    document.getElementById("occupancyHistoryEmptyTitle").textContent = title;
+    document.getElementById("occupancyHistoryEmptyText").textContent = text;
+    document.getElementById("occupancyHistoryLegend").hidden = true;
+    document.getElementById("occupancyHistoryCaption").hidden = true;
+    document.getElementById("occupancyPeriods").hidden = true;
+    document.getElementById("occupancyPeriodList").replaceChildren();
+    document.getElementById("occupancyPeriodListMore").replaceChildren();
+    document.getElementById("occupancyPeriodsMore").hidden = true;
+    document.getElementById("occupancyPeriodsCount").textContent = "";
+}
+
+// The dashed line is the latest record's own threshold (drawn only when
+// that record has one).
+function describeThresholdLine(records, thresholds) {
+    const latest = records[records.length - 1].threshold;
+    if (latest === null) return "The latest record has no stored decision threshold, so no threshold line is drawn.";
+    const value = `${formatOccupancyProbability(latest)} %`;
+    return thresholds.size > 1
+        ? `The decision threshold differs between records; the dashed line shows the latest record's, ${value}.`
+        : `Dashed line: the decision threshold stored with the records, ${value}.`;
+}
+
+function describeOccupancySources(records) {
+    const counts = {};
+    records.forEach(record => { counts[record.source] = (counts[record.source] || 0) + 1; });
+    const names = Object.keys(counts).sort();
+    if (names.length > 1) {
+        return `Records from more than one source: ${names.map(name => `${OCCUPANCY_SOURCES[name].name} (${counts[name]})`).join(", ")}.`;
+    }
+    switch (names[0]) {
+        case "simulated": return "Simulated telemetry: these are not hardware measurements.";
+        case "esp32": return "Records labelled ESP32 by the backend.";
+        default: return "Records replayed from a dataset.";
+    }
+}
+
+function renderPeriods(periods) {
+    const items = periods.map(period => {
+        const kind = period.kind === "none" ? "none" : period.kind.toLowerCase();
+        const item = makeElement("li", `period-item period-item--${kind}`);
+        const meta = [describePeriodLength(period.to - period.from)];
+        if (period.kind !== "none") {
+            meta.push(`${period.records} ${period.records === 1 ? "record" : "records"}`, OCCUPANCY_SOURCES[period.source].name);
+        }
+        item.append(
+            makeElement("span", "period-status", period.kind === "none" ? "No record" : period.kind),
+            makeElement("span", "period-time", `${formatRecordClock(period.from)} – ${formatRecordClock(period.to)}`),
+            makeElement("span", "period-meta", meta.join(" · "))
+        );
+        return item;
+    });
+    // The newest periods are listed; every earlier one is one click away,
+    // so no period of the chart (a gap without records included) is left
+    // out of the list.
+    const earlier = items.slice(OCCUPANCY_PERIODS_SHOWN);
+    document.getElementById("occupancyPeriodList").replaceChildren(...items.slice(0, OCCUPANCY_PERIODS_SHOWN));
+    document.getElementById("occupancyPeriodListMore").replaceChildren(...earlier);
+    document.getElementById("occupancyPeriodListMore").start = OCCUPANCY_PERIODS_SHOWN + 1;
+    document.getElementById("occupancyPeriodsMore").hidden = earlier.length === 0;
+    document.getElementById("occupancyPeriodsMoreLabel").textContent =
+        `Show ${earlier.length} earlier ${earlier.length === 1 ? "period" : "periods"}`;
+    const gaps = periods.filter(period => period.kind === "none").length;
+    document.getElementById("occupancyPeriodsCount").textContent = periods.length === 0 ? ""
+        : `${periods.length} ${periods.length === 1 ? "period" : "periods"} in the chart, newest first`
+            + (gaps > 0 ? `, ${gaps} without a record` : "");
+    document.getElementById("occupancyPeriods").hidden = items.length === 0;
+}
+
+function renderOccupancyHistory() {
+    const selected = energyAnalytics.selectedDeviceId;
+    const current = currentOccupancy();
+    const section = document.getElementById("occupancyHistory");
+    const outdated = document.getElementById("occupancyHistoryOutdated");
+    const isOutdated = Boolean(current && current.outdated);
+    outdated.hidden = !isOutdated;
+    outdated.textContent = isOutdated
+        ? `Out of date: this history was received at ${formatClock(current.receivedAt)} and could not be refreshed.`
+        : "";
+    if (isOutdated) section.dataset.outdated = "true";
+    else delete section.dataset.outdated;
+
+    if (!current) {
+        const failure = occupancyModule.historyError;
+        if (occupancyModule.request && occupancyModule.request.kind === "occupancy") {
+            setOccupancyHistoryEmpty("loading", "Loading occupancy history...", `Requesting the newest stored predictions for ${selected}.`);
+        } else if (failure && failure.deviceId === selected) {
+            setOccupancyHistoryEmpty("error", "Occupancy history not available", failure.message);
+        } else {
+            setOccupancyHistoryEmpty("idle", OCCUPANCY_PLACEHOLDERS.historyTitle, OCCUPANCY_PLACEHOLDERS.historyText);
+        }
+        return;
+    }
+
+    const view = current.view;
+    if (view.total === 0) {
+        setOccupancyHistoryEmpty("empty", "No predictions stored", `No occupancy predictions are stored for ${selected}.`);
+        return;
+    }
+    if (view.records.length === 0) {
+        setOccupancyHistoryEmpty("empty", "The stored records could not be read",
+            "Every record in the response was incomplete, so nothing is drawn.");
+        return;
+    }
+    if (view.inWindow.length === 0) {
+        setOccupancyHistoryEmpty("empty", "No predictions in the last 24 hours",
+            `The latest stored prediction is from ${formatRecordTime(view.latest.time)} `
+            + `(${formatRecordAge(recordAgeSeconds(view.latest.time, view.end))} before the request). `
+            + "Nothing is drawn for time without records.");
+        return;
+    }
+
+    const canvas = document.getElementById("occupancyHistoryChart");
+    document.getElementById("occupancyHistoryEmpty").hidden = true;
+    if (!drawOccupancyChart(canvas, current)) return;
+    section.dataset.state = "ready";
+    document.getElementById("occupancyHistoryLegend").hidden = false;
+    renderPeriods(occupancyPeriods(current.segments, current.start, view.end));
+
+    const records = view.inWindow;
+    const thresholds = new Set(records.map(record => record.threshold).filter(value => value !== null));
+    const older = view.records.length - records.length;
+    const lines = [
+        `Times in your browser's time zone, ${describeTimeZone(current.start, view.end)}. `
+            + `Each prediction is drawn until the next one for at most ${OCCUPANCY_RECENT_SECONDS} s; `
+            + "longer gaps are shown as no record, never as unoccupied.",
+        `${records.length} ${records.length === 1 ? "prediction" : "predictions"} from `
+            + `${formatRecordTime(records[0].time)} to ${formatRecordTime(records[records.length - 1].time)}.`
+            + (view.hasMore ? ` The backend returned the newest ${formatNumber(view.returned, 0)} of ${formatNumber(view.total, 0)} stored; older ones are not shown.` : "")
+            + (older > 0 ? ` ${older} returned ${older === 1 ? "record is" : "records are"} older than 24 hours and not drawn.` : ""),
+        describeOccupancySources(records),
+        describeThresholdLine(records, thresholds),
+        view.unreadable > 0
+            ? `${view.unreadable} ${view.unreadable === 1 ? "record was" : "records were"} incomplete and ${view.unreadable === 1 ? "is" : "are"} not shown.`
+            : "",
+        view.repeated > 0
+            ? `${view.repeated} repeated ${view.repeated === 1 ? "record was" : "records were"} counted once.`
+            : "",
+        `History received at ${formatClock(current.receivedAt)}.`
+    ].filter(Boolean);
+    const caption = document.getElementById("occupancyHistoryCaption");
+    caption.replaceChildren(...lines.map(text => makeElement("span", "", text)));
+    caption.hidden = false;
+}
+
+function renderOccupancyData() {
+    renderOccupancyKpis();
+    renderEnvironment();
+    renderOccupancyHistory();
+}
+
+// ---------- Loading ----------
+
+function cancelOccupancyRequest() {
+    const request = occupancyModule.request;
+    if (!request) return;
+    occupancyModule.request = null;
+    if (request.controller) request.controller.abort();
+}
+
+function clearLoadedOccupancy() {
+    occupancyModule.loadedDeviceId = null;
+    occupancyModule.lastSuccessAt = null;
+    occupancyModule.history = null;
+    occupancyModule.historyError = null;
+    occupancyModule.environment = null;
+    occupancyModule.environmentError = null;
+}
+
+function describeLoadedOccupancy(deviceId) {
+    const history = currentOccupancy();
+    const environment = currentEnvironment();
+    const latest = history && history.view.latest;
+    const reading = environment && environment.reading;
+    if (!latest && !reading) {
+        return { state: "empty", message: `No predictions or sensor readings are stored for ${deviceId}.`, source: null };
+    }
+    if (!latest) {
+        return {
+            state: "empty",
+            message: `No occupancy predictions are stored for ${deviceId}; only a sensor reading is shown.`,
+            source: reading.source
+        };
+    }
+    const age = formatRecordAge(recordAgeSeconds(latest.time, history.view.end));
+    const when = `${formatRecordTime(latest.time)} (${age} before the request)`;
+    if (!isRecent(latest.time, history.view.end)) {
+        return {
+            state: "stale",
+            message: `No recent readings for ${deviceId}. Latest prediction: ${when}. It is not the room's current state.`,
+            source: latest.source
+        };
+    }
+    return { state: "ready", message: `Occupancy data received for ${deviceId}. Latest prediction: ${when}.`, source: latest.source };
+}
+
+function showOccupancyFailure(message, request, errors) {
+    const selected = energyAnalytics.selectedDeviceId;
+    occupancyModule.needsRefresh = true;
+    // Results from an earlier load stay visible, marked as out of date;
+    // without an earlier result, each part says why.
+    let kept = false;
+    [["history", "historyError"], ["environment", "environmentError"]].forEach(([name, errorName]) => {
+        if (request.received[name]) return;
+        const shown = occupancyModule[name];
+        if (shown && shown.deviceId === selected) {
+            shown.outdated = true;
+            kept = true;
+        } else if (errors[name] && selected) {
+            occupancyModule[errorName] = { deviceId: selected, message: describeOccupancyError(errors[name], selected) };
+        }
+    });
+    const anyShown = Boolean(currentOccupancy() || currentEnvironment());
+    if (kept) {
+        setOccupancyStatus("stale", `${message} Values marked out of date are from an earlier update.`);
+    } else {
+        setOccupancyStatus("error", message);
+    }
+    if (!anyShown) setOccupancySource(undefined);
+    if (request.manual) showNotification(`Refresh failed: ${message}`, "error");
+}
+
+// discover: reload the device list first (first visit and Refresh).
+async function loadOccupancy(discover, manual = false) {
+    if (!occupancyViewActive()) return;
+    cancelOccupancyRequest();
+
+    const request = {
+        kind: discover ? "devices" : "occupancy",
+        manual,
+        received: {},
+        controller: typeof AbortController === "function" ? new AbortController() : null
+    };
+    const signal = request.controller ? request.controller.signal : undefined;
+    occupancyModule.request = request;
+    occupancyModule.needsRefresh = false;
+    updateOccupancyControls();
+
+    let note = "";
+    try {
+        if (discover) {
+            setOccupancyStatus("loading", "Loading registered devices...");
+            const body = await fetchEnergyApi("/api/v1/devices", { limit: DEVICE_LIST_LIMIT }, signal);
+            if (occupancyModule.request !== request) return;
+            const list = validateDeviceList(body);
+            if (!list) throw new EnergyRequestError("malformed");
+            note = applyDeviceList(list);
+            if (!energyAnalytics.selectedDeviceId) {
+                setOccupancyStatus("empty",
+                    "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+                setOccupancySource(undefined);
+                return;
+            }
+            request.kind = "occupancy";
+            updateOccupancyControls();
+        }
+
+        const deviceId = energyAnalytics.selectedDeviceId;
+        setOccupancyStatus("loading", `Loading occupancy data for ${deviceId}...`);
+        renderOccupancyData();
+        const { data, failures } = await loadDeviceOccupancy(deviceId, signal);
+        if (occupancyModule.request !== request) return;
+
+        // Each part needs only its own response: one failing does not
+        // remove the other.
+        if (data.history) {
+            occupancyModule.history = {
+                deviceId, body: data.history, view: buildOccupancyView(data.history), receivedAt: new Date(), outdated: false
+            };
+            occupancyModule.historyError = null;
+            request.received.history = true;
+        }
+        if (data.environment) {
+            const item = data.environment.items[0];
+            occupancyModule.environment = {
+                deviceId, body: data.environment, reading: item ? readEnvironmentReading(item) : null,
+                receivedAt: new Date(), outdated: false
+            };
+            occupancyModule.environmentError = null;
+            request.received.environment = true;
+        }
+        if (failures.length > 0) {
+            const errorOf = name => {
+                const failure = failures.find(item => item.name === name);
+                return failure ? failure.error : null;
+            };
+            if (data.history || data.environment) setOccupancySource(describeLoadedOccupancy(deviceId).source);
+            showOccupancyFailure(`${note ? `${note} ` : ""}${describeOccupancyFailures(failures, deviceId)}`, request, {
+                history: errorOf("history"),
+                environment: errorOf("environment")
+            });
+            return;
+        }
+        occupancyModule.loadedDeviceId = deviceId;
+        occupancyModule.lastSuccessAt = new Date();
+        const loaded = describeLoadedOccupancy(deviceId);
+        setOccupancyStatus(loaded.state, `${note ? `${note} ` : ""}${loaded.message}`);
+        setOccupancySource(loaded.source);
+        if (manual) showNotification(`Occupancy data refreshed for ${deviceId}.`, "success");
+    } catch (error) {
+        if (occupancyModule.request !== request || isAbortError(error)) return;
+        showOccupancyFailure(describeOccupancyError(error, energyAnalytics.selectedDeviceId), request,
+            { history: error, environment: error });
+    } finally {
+        if (occupancyModule.request === request) {
+            occupancyModule.request = null;
+            updateOccupancyControls();
+            renderLastOccupancyUpdate();
+            renderOccupancyData();
+        }
+    }
+}
+
+// Runs after every view change (the navigation listener runs first).
+function onOccupancyViewChange() {
+    if (!occupancyViewActive()) {
+        if (occupancyModule.request) {
+            // Leaving the view stops its requests; they resume on return.
+            cancelOccupancyRequest();
+            updateOccupancyControls();
+            setOccupancyStatus("idle", "Loading stopped when you left this view. It continues when you return.");
+            renderOccupancyData();
+        }
+        return;
+    }
+    placeDeviceField("occupancy");
+    updateOccupancyControls();
+    // A chart received while the view was hidden is drawn now that it has a size.
+    renderOccupancyHistory();
+    if (occupancyModule.request || occupancyModule.needsRefresh) return;
+    if (!energyAnalytics.devices) {
+        loadOccupancy(true);
+    } else if (!energyAnalytics.selectedDeviceId) {
+        setOccupancyStatus("empty",
+            "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+    } else if (occupancyModule.loadedDeviceId !== energyAnalytics.selectedDeviceId) {
+        loadOccupancy(false);
+    }
+}
+
+// Called by the shared Device field's handler (onEnergyDeviceChange) after
+// selectDevice() has discarded the old device's results: the old values go
+// at once, and the new device loads now if this view is shown (otherwise
+// when it is next shown).
+function onOccupancyDeviceSelected() {
+    renderLastOccupancyUpdate();
+    setOccupancySource(undefined);
+    if (!occupancyViewActive()) {
+        setOccupancyStatus("idle", OCCUPANCY_PLACEHOLDERS.status);
+    }
+    renderOccupancyData();
+    loadOccupancy(false);
+}
+
+function onOccupancyRefresh() {
+    if (occupancyModule.request) return; // one load at a time
+    loadOccupancy(true, true);
+}
+
+function rememberOccupancyPlaceholders() {
+    OCCUPANCY_KPI_IDS.forEach(id => {
+        OCCUPANCY_PLACEHOLDERS[id] = document.getElementById(`${id}Meta`).textContent;
+    });
+    OCCUPANCY_PLACEHOLDERS.status = document.getElementById("occupancyFreshness").textContent.replace(/\s+/g, " ").trim();
+    OCCUPANCY_PLACEHOLDERS.environment = document.getElementById("occupancyEnvironmentStatus").textContent.trim();
+    OCCUPANCY_PLACEHOLDERS.historyTitle = document.getElementById("occupancyHistoryEmptyTitle").textContent;
+    OCCUPANCY_PLACEHOLDERS.historyText = document.getElementById("occupancyHistoryEmptyText").textContent;
+}
+
+function initializeOccupancy() {
+    rememberOccupancyPlaceholders();
+    window.addEventListener("resize", () => {
+        if (occupancyViewActive()) renderOccupancyHistory();
+    });
+    document.getElementById("occupancyRefresh").addEventListener("click", onOccupancyRefresh);
+    window.addEventListener("hashchange", onOccupancyViewChange);
+    onOccupancyViewChange();
+}
+
+
+// 12. INITIALIZE APPLICATION
 
 document.addEventListener("DOMContentLoaded", function () {
 
     updateCurrentDate();
     initializeNavigation();
     initializeEnergyAnalytics();
+    initializeOccupancy();
     renderOccupancyInputs();
     renderEnergyChart();
 

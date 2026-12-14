@@ -565,7 +565,8 @@ def test_fixtures_are_real_backend_responses(api_fixtures):
 def energy_js():
     source = (FRONTEND / "js" / "app.js").read_text(encoding="utf-8")
     start = source.index("// 10. ENERGY ANALYTICS")
-    return source[start:source.index("// 11. INITIALIZE APPLICATION", start)]
+    # Updated in Task 15F-H: section 11 is now the Occupancy view.
+    return source[start:source.index("// 11. OCCUPANCY", start)]
 
 
 def test_device_id_rule_matches_backend(energy_js):

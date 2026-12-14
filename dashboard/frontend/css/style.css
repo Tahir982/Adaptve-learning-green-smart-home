@@ -2469,3 +2469,327 @@ button {
         width: 100%;
     }
 }
+
+/* ---------- Occupancy view (Task 15F-H) ---------- */
+.kpi[data-status="occupied"] .kpi-value {
+    color: var(--accent);
+}
+
+.kpi[data-status="unoccupied"] .kpi-value {
+    color: var(--text-2);
+}
+
+.fresh-badge {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    vertical-align: 1px;
+}
+
+.fresh-badge--recent {
+    background: var(--success-soft);
+    color: var(--success);
+}
+
+.fresh-badge--stale {
+    background: var(--amber-soft);
+    color: var(--amber);
+}
+
+.env-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.env-metric {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+}
+
+.env-metric-body {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.env-metric-value {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px;
+    color: var(--text);
+    font-size: 22px;
+    font-weight: 650;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+}
+
+.env-metric-value .unit {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.env-metric-note {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.env-metric[data-state="empty"] .env-metric-value,
+.env-metric[data-state="missing"] .env-metric-value,
+.env-metric[data-state="loading"] .env-metric-value {
+    color: var(--subtle);
+}
+
+.env-metric[data-state="missing"] .env-metric-note {
+    color: var(--amber);
+}
+
+.env-status {
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+#occupancyEnvironment[data-state="error"] .env-status {
+    color: var(--danger);
+}
+
+[data-outdated="true"] .env-metric-value,
+[data-outdated="true"] .chart-canvas--occupancy,
+[data-outdated="true"] .period-list {
+    opacity: 0.55;
+}
+
+.chart-canvas--occupancy {
+    height: 250px;
+}
+
+.chart-canvas .occ-band--occupied {
+    fill: var(--accent);
+}
+
+.chart-canvas .occ-band--unoccupied {
+    fill: #a3b1c2;
+}
+
+.chart-canvas .occ-band--none {
+    fill: url(#occupancyHatch);
+}
+
+.chart-canvas .occ-line {
+    fill: none;
+    stroke: var(--navy-700);
+    stroke-width: 1.8;
+    stroke-linejoin: round;
+}
+
+.chart-canvas .occ-point {
+    fill: var(--navy-700);
+}
+
+.chart-canvas .occ-threshold {
+    stroke: var(--amber);
+    stroke-width: 1.2;
+    stroke-dasharray: 5 4;
+}
+
+.chart-canvas .occ-axis,
+.chart-canvas .occ-tick {
+    stroke: var(--border-strong);
+    stroke-width: 1;
+}
+
+.chart-canvas .occ-row-label {
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.legend-box--occupied {
+    background: var(--accent);
+}
+
+.legend-box--unoccupied {
+    background: #a3b1c2;
+}
+
+.legend-swatch--probability {
+    border-top: 2px solid var(--navy-700);
+}
+
+.legend-swatch--threshold {
+    border-top: 2px dashed var(--amber);
+}
+
+.occupancy-legend[hidden],
+.occupancy-periods[hidden] {
+    display: none;
+}
+
+.occupancy-periods {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.occupancy-periods h4 {
+    color: var(--text-2);
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.occupancy-periods-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+}
+
+.occupancy-periods-count {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.period-more[hidden] {
+    display: none;
+}
+
+.period-more > summary {
+    width: fit-content;
+    padding: 4px 0;
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.period-more > summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.period-more[open] > summary {
+    margin-bottom: 8px;
+}
+
+.period-more .period-list {
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+.period-list {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    list-style: none;
+}
+
+.period-item {
+    display: grid;
+    grid-template-columns: 118px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 8px 12px;
+    font-size: 13px;
+}
+
+.period-item + .period-item {
+    border-top: 1px solid var(--border);
+}
+
+.period-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+}
+
+.period-status::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    flex: none;
+    border-radius: 2px;
+}
+
+.period-item--occupied .period-status::before {
+    background: var(--accent);
+}
+
+.period-item--unoccupied .period-status::before {
+    background: #a3b1c2;
+}
+
+.period-item--none .period-status {
+    color: var(--muted);
+}
+
+.period-item--none .period-status::before {
+    border: 1px solid var(--border-strong);
+    background: repeating-linear-gradient(135deg, var(--border-strong) 0 1.5px, transparent 1.5px 4px);
+}
+
+.period-time {
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.period-meta {
+    color: var(--muted);
+    font-size: 12px;
+    text-align: right;
+}
+
+@media (max-width: 1279px) {
+    .env-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 767px) {
+    .env-metric {
+        padding: 12px;
+    }
+
+    .env-metric-value {
+        font-size: 19px;
+    }
+
+    .chart-canvas--occupancy {
+        height: 230px;
+    }
+
+    .period-item {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .period-time {
+        grid-column: 1 / -1;
+        grid-row: 2;
+    }
+}
+
+@media (max-width: 400px) {
+    .env-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
