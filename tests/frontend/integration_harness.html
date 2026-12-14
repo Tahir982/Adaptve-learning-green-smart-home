@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Dashboard integration browser tests</title>
+    <style>
+        body { font: 14px system-ui, sans-serif; margin: 16px; }
+        iframe { width: 1440px; height: 900px; border: 1px solid #ccc; }
+        .fail { color: #b42318; }
+    </style>
+</head>
+<body>
+    <!-- Test only: run by tests/test_dashboard_integration.py. Each scenario
+         loads the real dashboard in an iframe; its requests are forwarded
+         to a real backend on a temporary database. -->
+    <h1>Dashboard integration browser tests</h1>
+    <ol id="log"></ol>
+    <div id="frames"></div>
+    <script src="integration_harness.js"></script>
+</body>
+</html>

@@ -110,6 +110,18 @@ function setApiStatus(state) {
         : `Backend: ${API_BASE_URL}`;
 }
 
+// The header status also follows every module request (Task 15F-K): no
+// answer at all means offline, any HTTP answer means the backend is
+// running. sentAt (performance.now() when the request was sent) stops an
+// answer to an older request from overriding a newer one's result.
+let apiStatusSentAt = -Infinity;
+
+function noteApiReachable(sentAt, reachable) {
+    if (sentAt < apiStatusSentAt) return;
+    apiStatusSentAt = sentAt;
+    setApiStatus(reachable ? "online" : "offline");
+}
+
 async function checkApiHealth() {
     setApiStatus("checking");
 
@@ -1269,6 +1281,7 @@ function energyErrorFromResponse(status, body) {
 
 async function fetchEnergyApi(path, params, signal) {
     const query = new URLSearchParams(params).toString();
+    const sentAt = performance.now();
     let response;
     let text;
     try {
@@ -1281,8 +1294,10 @@ async function fetchEnergyApi(path, params, signal) {
     } catch (error) {
         if (isAbortError(error)) throw error;
         // No response: backend not running, or the browser blocked it.
+        noteApiReachable(sentAt, false);
         throw new EnergyRequestError("network");
     }
+    noteApiReachable(sentAt, true);
 
     let body;
     try {
@@ -1547,11 +1562,11 @@ function updateDeviceSelect() {
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
 }
 
-// A new device discards every loaded result of the old one in both views,
-// so neither can show another device's data; each view loads the new
-// device when it is shown.
-function selectDevice(deviceId) {
-    energyAnalytics.selectedDeviceId = deviceId;
+// A new device discards every loaded result of the old one in every view,
+// so none can show another device's data, and every failed load waiting
+// for Refresh (that was the old device's); each view loads the new device
+// when it is shown.
+function discardDeviceResults() {
     clearLoadedEnergy();
     clearLoadedOccupancy();
     clearLoadedAppliances();
@@ -1559,6 +1574,11 @@ function selectDevice(deviceId) {
     energyAnalytics.needsRefresh = false;
     occupancyModule.needsRefresh = false;
     applianceModule.needsRefresh = false;
+}
+
+function selectDevice(deviceId) {
+    energyAnalytics.selectedDeviceId = deviceId;
+    discardDeviceResults();
     saveEnergyDevice(deviceId);
 }
 
@@ -2790,12 +2810,10 @@ function applyDeviceList(list) {
     }
     if (list.hasMore) notes.push(`Showing the first ${DEVICE_LIST_LIMIT} devices.`);
 
-    if (selected !== current) {
-        clearLoadedEnergy();
-        clearLoadedOccupancy();
-        clearLoadedAppliances();
-        clearLoadedAlerts();
-    }
+    // A different device (the selected one is no longer registered): as for
+    // a choice in the Device field (Task 15F-K: a view whose load had failed
+    // for the old device no longer waits for Refresh).
+    if (selected !== current) discardDeviceResults();
     energyAnalytics.devices = list.devices;
     energyAnalytics.selectedDeviceId = selected;
     renderDeviceOptions();
@@ -4770,14 +4788,26 @@ function describeLoadedAppliances(deviceId) {
         .map(name => ({ name, shown: currentApplianceHistory(name) }))
         .filter(item => item.shown && item.shown.view.latest)
         .map(item => ({ name: item.name, record: item.shown.view.latest, end: item.shown.view.end }));
+    // Without a readable reading, an appliance either has none stored or
+    // has stored readings that could not be read (Task 15F-K: the second
+    // is not described as the first).
+    const missing = APPLIANCE_NAMES.filter(name => !latest.some(item => item.name === name));
+    const unreadable = missing.filter(name => {
+        const shown = currentApplianceHistory(name);
+        return Boolean(shown) && shown.view.total > 0;
+    });
+    const absent = missing.filter(name => !unreadable.includes(name));
+    const missingText = (absent.length > 0 ? ` No ${absent.join(" or ")} readings are stored.` : "")
+        + (unreadable.length > 0 ? ` The stored ${unreadable.join(" and ")} readings could not be read.` : "");
     if (latest.length === 0) {
-        return { state: "empty", message: `No Fan or LED readings are stored for ${deviceId}.`, sources: [] };
+        if (unreadable.length === 0) {
+            return { state: "empty", message: `No Fan or LED readings are stored for ${deviceId}.`, sources: [] };
+        }
+        return { state: "error", message: `No readable Fan or LED readings for ${deviceId}.${missingText}`, sources: [] };
     }
     const sources = latest.map(item => item.record.source);
-    const missing = APPLIANCE_NAMES.filter(name => !latest.some(item => item.name === name));
     const stale = latest.filter(item => !isRecent(item.record.time, item.end));
     const describe = item => `${item.name} ${formatRecordTime(item.record.time)} (${formatRecordAge(recordAgeSeconds(item.record.time, item.end))} before the request)`;
-    const missingText = missing.length > 0 ? ` No ${missing.join(" or ")} readings are stored.` : "";
     if (stale.length > 0) {
         return {
             state: "stale",
@@ -5187,6 +5217,7 @@ async function fetchAlertSummary(deviceId, endTime, signal) {
 // no query and no custom header. It is never aborted, because the backend
 // may already have stored it.
 async function postAlertAcknowledgement(eventId) {
+    const sentAt = performance.now();
     let response;
     let text;
     try {
@@ -5196,8 +5227,10 @@ async function postAlertAcknowledgement(eventId) {
         });
         text = await response.text();
     } catch (error) {
+        noteApiReachable(sentAt, false);
         throw new EnergyRequestError("network");
     }
+    noteApiReachable(sentAt, true);
     let body;
     try {
         body = JSON.parse(text);
