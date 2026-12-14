@@ -2793,3 +2793,327 @@ button {
         grid-template-columns: minmax(0, 1fr);
     }
 }
+
+/* ---------- Appliances view (Task 15F-I) ---------- */
+.ap-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+}
+
+.ap-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+    padding: 20px;
+    border-top: 3px solid var(--border-strong);
+}
+
+.ap-card--fan {
+    border-top-color: var(--blue);
+}
+
+.ap-card--led {
+    border-top-color: var(--amber);
+}
+
+.ap-card-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.ap-card-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius);
+}
+
+.ap-card-icon .icon {
+    width: 22px;
+    height: 22px;
+}
+
+.ap-card-icon--blue { background: var(--blue-soft); color: var(--blue); }
+.ap-card-icon--amber { background: var(--amber-soft); color: var(--amber); }
+
+.ap-card-title {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.ap-card-title h3 {
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 650;
+}
+
+.ap-card-sub {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.ap-state {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+}
+
+.ap-state::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+.ap-state[data-state="none"]::before {
+    display: none;
+}
+
+.ap-state[data-state="on"] {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.ap-state[data-state="off"] {
+    border-color: var(--border-strong);
+    background: #eef2f6;
+    color: var(--text-2);
+}
+
+.ap-state[data-state="unknown"] {
+    border-style: dashed;
+    color: var(--amber);
+}
+
+.ap-state[data-state="unknown"]::before {
+    background: transparent;
+    border: 1.5px solid currentColor;
+}
+
+.ap-power {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    color: var(--text);
+    font-size: 34px;
+    font-weight: 700;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+}
+
+.ap-power .unit {
+    color: var(--muted);
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.ap-card[data-state="empty"] .ap-power,
+.ap-card[data-state="loading"] .ap-power,
+.ap-card[data-state="error"] .ap-power {
+    color: var(--subtle);
+}
+
+.ap-note {
+    min-height: 19px;
+    color: var(--text-2);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.ap-card[data-state="stale"] .ap-note,
+.ap-card[data-outdated="true"] .ap-note {
+    color: var(--amber);
+}
+
+.ap-card[data-state="error"] .ap-note {
+    color: var(--danger);
+}
+
+.ap-card[data-outdated="true"] .ap-power,
+.ap-card[data-outdated="true"] .ap-facts {
+    opacity: 0.6;
+}
+
+.ap-facts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+    margin: 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+}
+
+.ap-fact {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.ap-fact dt {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+}
+
+.ap-fact dt .icon {
+    width: 13px;
+    height: 13px;
+}
+
+.ap-fact dd {
+    margin: 0;
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.ap-source-name {
+    display: block;
+    font-weight: 600;
+}
+
+.ap-source-note {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.ap-chart {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+}
+
+.ap-chart + .ap-chart {
+    margin-top: 10px;
+}
+
+.ap-chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding: 0 4px;
+}
+
+.ap-chart-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 650;
+}
+
+.ap-chart-summary {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.chart-canvas--ap {
+    height: 200px;
+}
+
+[data-outdated="true"] .chart-canvas--ap {
+    opacity: 0.55;
+}
+
+.chart-canvas .ap-line {
+    fill: none;
+    stroke-width: 2;
+    stroke-linejoin: round;
+}
+
+.chart-canvas .ap-line--fan { stroke: var(--blue); }
+.chart-canvas .ap-line--led { stroke: var(--amber); }
+.chart-canvas .ap-point--fan { fill: var(--blue); }
+.chart-canvas .ap-point--led { fill: var(--amber); }
+
+.chart-canvas .ap-band--on { fill: var(--accent); }
+.chart-canvas .ap-band--off { fill: #a3b1c2; }
+
+.chart-canvas .ap-band--unknown {
+    fill: var(--surface);
+    stroke: var(--amber);
+    stroke-dasharray: 2 2;
+}
+
+.chart-canvas .ap-axis,
+.chart-canvas .ap-tick {
+    stroke: var(--border-strong);
+    stroke-width: 1;
+}
+
+.chart-canvas .ap-row-label {
+    font-size: 10px;
+    font-weight: 600;
+}
+
+.ap-legend[hidden] {
+    display: none;
+}
+
+.legend-box--ap-on { background: var(--accent); }
+.legend-box--ap-off { background: #a3b1c2; }
+
+.legend-swatch--ap-power {
+    border-top: 2.5px solid var(--text-2);
+}
+
+@media (max-width: 1023px) {
+    .ap-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 767px) {
+    .ap-card {
+        padding: 16px;
+    }
+
+    .ap-power {
+        font-size: 28px;
+    }
+
+    .chart-canvas--ap {
+        height: 190px;
+    }
+}
+
+@media (max-width: 400px) {
+    .ap-facts {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}

@@ -75,11 +75,10 @@
                     <svg class="icon"><use href="#i-bolt"/></svg>
                     <span>Energy Analytics</span>
                 </a>
-                <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Appliances">
+                <a href="#appliances" class="nav-item" data-view="appliances">
                     <svg class="icon"><use href="#i-plug"/></svg>
                     <span>Appliances</span>
-                    <span class="nav-badge">In development</span>
-                </button>
+                </a>
                 <button type="button" class="nav-item is-unavailable" aria-disabled="true" data-module="Anomaly Alerts">
                     <svg class="icon"><use href="#i-alert"/></svg>
                     <span>Anomaly Alerts</span>
@@ -783,6 +782,167 @@
 
                 </div>
                 <!-- ============ END OCCUPANCY VIEW ============ -->
+
+                <!-- ============ APPLIANCES VIEW ============ -->
+                <!-- Recorded results only (Task 15F-I): every value below is a
+                     placeholder until a device's stored Fan and LED readings are
+                     loaded. Nothing here switches an appliance. -->
+                <div class="view" id="appliancesView" data-view="appliances" hidden>
+
+                    <section class="analytics-header" aria-labelledby="appliancesViewTitle">
+                        <div class="analytics-heading">
+                            <h2 id="appliancesViewTitle">Fan and LED readings</h2>
+                            <p>
+                                The recorded on/off states and power readings of the Fan and the
+                                LED for the selected device. These are stored readings, not a live
+                                view of the appliances.
+                            </p>
+                        </div>
+                        <!-- The Device field is the shared one (#analyticsDevice),
+                             moved here by app.js while this view is shown. -->
+                        <div class="analytics-toolbar" id="appliancesToolbar" role="group" aria-label="Appliances controls">
+                            <button type="button" class="btn btn--secondary" id="appliancesRefresh" data-label="Refresh" disabled>
+                                <svg class="icon icon--line"><use href="#i-refresh"/></svg>
+                                <span class="btn-label">Refresh</span>
+                            </button>
+                        </div>
+                    </section>
+
+                    <div class="analytics-status" id="appliancesStatus" data-state="idle">
+                        <div class="analytics-status-main" role="status">
+                            <span class="chip chip--muted" id="appliancesSource">Source: not loaded</span>
+                            <span class="analytics-status-text" id="appliancesFreshness">
+                                Appliance readings will appear when a device is selected.
+                            </span>
+                            <span class="analytics-status-updated" id="appliancesLastUpdate" hidden></span>
+                        </div>
+                        <span class="analytics-status-note">
+                            <svg class="icon"><use href="#i-lock"/></svg>
+                            Recorded readings only. No appliance is switched from this page.
+                        </span>
+                    </div>
+
+                    <p class="analytics-outdated" id="appliancesOutdated" hidden></p>
+
+                    <section class="ap-grid" id="appliancesCards" aria-label="Latest recorded Fan and LED readings">
+                        <article class="card ap-card ap-card--fan" id="apFanCard" data-state="empty" aria-labelledby="apFanName">
+                            <header class="ap-card-head">
+                                <span class="ap-card-icon ap-card-icon--blue"><svg class="icon"><use href="#i-fan"/></svg></span>
+                                <div class="ap-card-title">
+                                    <h3 id="apFanName">Fan</h3>
+                                    <span class="ap-card-sub">Latest recorded reading</span>
+                                </div>
+                                <span class="ap-state" id="apFanState" data-state="none">&mdash;</span>
+                            </header>
+                            <p class="ap-power"><span id="apFanPower">&mdash;</span><span class="unit" id="apFanPowerUnit">W</span></p>
+                            <p class="ap-note" id="apFanNote">Readings will appear when a device is selected.</p>
+                            <dl class="ap-facts">
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-clock"/></svg>Recorded at</dt>
+                                    <dd id="apFanTime">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-refresh"/></svg>Age</dt>
+                                    <dd id="apFanAge">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-database"/></svg>Source</dt>
+                                    <dd id="apFanSource">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-bolt"/></svg>Energy, last 24 h</dt>
+                                    <dd id="apFanEnergy">&mdash;</dd>
+                                </div>
+                            </dl>
+                        </article>
+                        <article class="card ap-card ap-card--led" id="apLedCard" data-state="empty" aria-labelledby="apLedName">
+                            <header class="ap-card-head">
+                                <span class="ap-card-icon ap-card-icon--amber"><svg class="icon"><use href="#i-bulb"/></svg></span>
+                                <div class="ap-card-title">
+                                    <h3 id="apLedName">LED</h3>
+                                    <span class="ap-card-sub">Latest recorded reading</span>
+                                </div>
+                                <span class="ap-state" id="apLedState" data-state="none">&mdash;</span>
+                            </header>
+                            <p class="ap-power"><span id="apLedPower">&mdash;</span><span class="unit" id="apLedPowerUnit">W</span></p>
+                            <p class="ap-note" id="apLedNote">Readings will appear when a device is selected.</p>
+                            <dl class="ap-facts">
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-clock"/></svg>Recorded at</dt>
+                                    <dd id="apLedTime">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-refresh"/></svg>Age</dt>
+                                    <dd id="apLedAge">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-database"/></svg>Source</dt>
+                                    <dd id="apLedSource">&mdash;</dd>
+                                </div>
+                                <div class="ap-fact">
+                                    <dt><svg class="icon"><use href="#i-bolt"/></svg>Energy, last 24 h</dt>
+                                    <dd id="apLedEnergy">&mdash;</dd>
+                                </div>
+                            </dl>
+                        </article>
+                    </section>
+
+                    <section class="card module" id="appliancesHistory" data-state="idle" aria-labelledby="appliancesHistoryTitle">
+                        <header class="module-header module-header--wrap">
+                            <span class="module-icon module-icon--teal"><svg class="icon"><use href="#i-chart"/></svg></span>
+                            <div>
+                                <h3 id="appliancesHistoryTitle">Recorded state and power</h3>
+                                <p>Fan and LED readings on one time axis, over up to the last 24 hours (the newest 1,000 readings of each)</p>
+                            </div>
+                        </header>
+                        <p class="analytics-outdated" id="appliancesHistoryOutdated" hidden></p>
+                        <figure class="chart ap-chart" id="apFanFigure" aria-labelledby="apFanChartTitle">
+                            <figcaption class="ap-chart-head">
+                                <span class="ap-chart-title" id="apFanChartTitle"><span class="legend-box legend-box--fan"></span>Fan</span>
+                                <span class="ap-chart-summary" id="apFanChartSummary"></span>
+                            </figcaption>
+                            <div class="chart-canvas chart-canvas--ap" id="apFanChart">
+                                <div class="empty-state" id="apFanEmpty">
+                                    <svg class="icon"><use href="#i-chart"/></svg>
+                                    <p class="empty-title" id="apFanEmptyTitle">No Fan history yet</p>
+                                    <p class="empty-text" id="apFanEmptyText">The chart will appear when a device is selected and Fan readings are stored.</p>
+                                </div>
+                            </div>
+                        </figure>
+                        <figure class="chart ap-chart" id="apLedFigure" aria-labelledby="apLedChartTitle">
+                            <figcaption class="ap-chart-head">
+                                <span class="ap-chart-title" id="apLedChartTitle"><span class="legend-box legend-box--led"></span>LED</span>
+                                <span class="ap-chart-summary" id="apLedChartSummary"></span>
+                            </figcaption>
+                            <div class="chart-canvas chart-canvas--ap" id="apLedChart">
+                                <div class="empty-state" id="apLedEmpty">
+                                    <svg class="icon"><use href="#i-chart"/></svg>
+                                    <p class="empty-title" id="apLedEmptyTitle">No LED history yet</p>
+                                    <p class="empty-text" id="apLedEmptyText">The chart will appear when a device is selected and LED readings are stored.</p>
+                                </div>
+                            </div>
+                        </figure>
+                        <div class="chart-legend ap-legend" id="appliancesLegend" hidden>
+                            <span class="legend-item"><span class="legend-swatch legend-swatch--ap-power"></span>Recorded power (W)</span>
+                            <span class="legend-item"><span class="legend-box legend-box--ap-on"></span>ON</span>
+                            <span class="legend-item"><span class="legend-box legend-box--ap-off"></span>OFF</span>
+                            <span class="legend-item"><span class="legend-box legend-box--none"></span>No record</span>
+                        </div>
+                        <div class="trend-caption" id="appliancesCaption" hidden></div>
+                    </section>
+
+                    <p class="note analytics-footnote" id="appliancesNote">
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <span>
+                            Each state and power value is shown as the backend stored it. A stored
+                            reading is not evidence that any physical appliance is present or
+                            reporting now. Anomaly results are not shown here, and this page does
+                            not switch or control anything.
+                        </span>
+                    </p>
+
+                </div>
+                <!-- ============ END APPLIANCES VIEW ============ -->
 
             </main>
 

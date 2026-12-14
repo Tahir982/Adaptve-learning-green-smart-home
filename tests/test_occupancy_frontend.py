@@ -288,7 +288,7 @@ def test_fixtures_cover_the_cases(api_fixtures):
 def occupancy_js():
     source = (FRONTEND / "js" / "app.js").read_text(encoding="utf-8")
     start = source.index("// 11. OCCUPANCY")
-    return source[start:source.index("// 12. INITIALIZE APPLICATION", start)]
+    return source[start:source.index("// 12. APPLIANCES", start)]  # Updated in Task 15F-I
 
 
 def test_only_read_only_history_endpoints(occupancy_js):

@@ -124,13 +124,14 @@ async function checkApiHealth() {
 
 // 3. NAVIGATION
 
-// Views selected by the URL hash: #overview (default), #energy and
-// #occupancy (Task 15F-H). Navigation only shows and hides views; it sends
-// no request.
+// Views selected by the URL hash: #overview (default), #energy,
+// #occupancy (Task 15F-H) and #appliances (Task 15F-I). Navigation only
+// shows and hides views; it sends no request.
 const VIEWS = {
     overview: { title: "Overview", viewId: "overviewView" },
     energy: { title: "Energy Analytics", viewId: "analyticsView" },
-    occupancy: { title: "Occupancy", viewId: "occupancyView" }
+    occupancy: { title: "Occupancy", viewId: "occupancyView" },
+    appliances: { title: "Appliances", viewId: "appliancesView" }
 };
 const DEFAULT_VIEW = "overview";
 const DOCUMENT_TITLE = document.title;
@@ -1520,10 +1521,12 @@ function renderDeviceOptions() {
 //
 // The dashboard has one Device field (#analyticsDevice) and one selected
 // device (energyAnalytics.selectedDeviceId, saved as in Task 15F-D). The
-// Energy Analytics and Occupancy views both use it: the field is moved
-// into the toolbar of whichever of the two views is shown, so there is
-// never a second selector to keep in step.
-const DEVICE_FIELD_TOOLBARS = { energy: "analyticsToolbar", occupancy: "occupancyToolbar" };
+// Energy Analytics, Occupancy and Appliances (Task 15F-I) views all use
+// it: the field is moved into the toolbar of whichever of them is shown,
+// so there is never a second selector to keep in step.
+const DEVICE_FIELD_TOOLBARS = {
+    energy: "analyticsToolbar", occupancy: "occupancyToolbar", appliances: "appliancesToolbar"
+};
 
 function placeDeviceField(viewName) {
     const toolbar = document.getElementById(DEVICE_FIELD_TOOLBARS[viewName]);
@@ -1535,7 +1538,7 @@ function placeDeviceField(viewName) {
 // is no device to choose. Only the shown view can have a request: each
 // view cancels its own requests when it is left.
 function updateDeviceSelect() {
-    const discovering = [energyAnalytics.request, occupancyModule.request]
+    const discovering = [energyAnalytics.request, occupancyModule.request, applianceModule.request]
         .some(request => Boolean(request) && request.kind === "devices");
     document.getElementById("analyticsDevice").disabled =
         discovering || !energyAnalytics.devices || energyAnalytics.devices.length === 0;
@@ -1548,8 +1551,10 @@ function selectDevice(deviceId) {
     energyAnalytics.selectedDeviceId = deviceId;
     clearLoadedEnergy();
     clearLoadedOccupancy();
+    clearLoadedAppliances();
     energyAnalytics.needsRefresh = false;
     occupancyModule.needsRefresh = false;
+    applianceModule.needsRefresh = false;
     saveEnergyDevice(deviceId);
 }
 
@@ -2784,6 +2789,7 @@ function applyDeviceList(list) {
     if (selected !== current) {
         clearLoadedEnergy();
         clearLoadedOccupancy();
+        clearLoadedAppliances();
     }
     energyAnalytics.devices = list.devices;
     energyAnalytics.selectedDeviceId = selected;
@@ -3039,6 +3045,7 @@ function onEnergyDeviceChange(event) {
     renderEnergyData();
     loadEnergyAnalytics(false);
     onOccupancyDeviceSelected();
+    onAppliancesDeviceSelected();
 }
 
 function onEnergyRefresh() {
@@ -4079,7 +4086,894 @@ function initializeOccupancy() {
 }
 
 
-// 12. INITIALIZE APPLICATION
+// 12. APPLIANCES: STORED FAN AND LED READINGS
+//
+// Task 15F-I. GET requests only, for the device selected in the shared
+// Device field (section 10): the Fan and the LED readings from the
+// read-only history endpoint, one request per appliance so that each loads
+// (and fails) on its own, and the 24-hour energy summary for the small
+// energy line on each card. Requests start when the Appliances view is
+// shown, when the device changes and when Refresh is pressed; there is no
+// polling. Every response is checked against the backend's schemas
+// (backend/api/history_schemas.py, energy_schemas.py) and kept in memory
+// only.
+//
+// Everything shown is a stored reading. The newest reading is the latest
+// recorded observation, not the appliance's state now; its age is measured
+// against the backend's own end_time. State and power are shown exactly as
+// stored: an OFF reading with power above 0 W is shown as both, and a
+// missing value is shown as missing, never as OFF or 0 W. Nothing here
+// switches an appliance or classifies anomalies.
+
+const APPLIANCE_NAMES = ["Fan", "LED"];
+const APPLIANCE_KEYS = { Fan: "Fan", LED: "Led" }; // element id part: apFanCard, apLedCard
+// The backend's largest page: the newest 1,000 readings of each appliance.
+const APPLIANCE_HISTORY_LIMIT = 1000;
+const APPLIANCE_STATES = ["ON", "OFF"];
+// The same 60 s rule as section 11 (the backend's maximum gap,
+// energy_calculation.DEFAULT_MAX_GAP_SECONDS): a reading is recent when at
+// most 60 s older than the backend's answer, and is drawn until the next
+// one for at most 60 s. Longer gaps are "no record", never OFF.
+const APPLIANCE_RECENT_SECONDS = OCCUPANCY_RECENT_SECONDS;
+const APPLIANCE_HOLD_MS = OCCUPANCY_HOLD_MS;
+const APPLIANCE_WINDOW_MS = OCCUPANCY_WINDOW_MS;     // at most the last 24 hours
+const APPLIANCE_MIN_SPAN_MS = OCCUPANCY_MIN_SPAN_MS; // at least 10 minutes wide
+const APPLIANCE_POINTS_UP_TO = 60;                   // dots on each reading up to this many
+const APPLIANCE_PART_LABELS = { Fan: "Fan readings", LED: "LED readings", energy: "24-hour energy" };
+
+const applianceModule = {
+    loadedDeviceId: null,  // device whose appliance data last loaded completely
+    lastSuccessAt: null,   // when this page received that data (browser clock)
+    history: { Fan: null, LED: null },      // { deviceId, body, view, receivedAt, outdated }
+    historyError: { Fan: null, LED: null }, // { deviceId, message }
+    energy: null,          // { deviceId, body, receivedAt, outdated }
+    energyError: null,     // { deviceId, message }
+    drawn: null,           // { start, end, segments: { Fan, LED } } of the charts on screen
+    needsRefresh: false,   // the last load failed: wait for Refresh
+    request: null          // the load in progress, if any
+};
+
+// ---------- Response checks ----------
+
+function validateApplianceHistory(name) {
+    return (body, deviceId) => isHistoryEnvelope(body, deviceId)
+        && body.filters.appliance_name === name
+        && body.items.length <= APPLIANCE_HISTORY_LIMIT;
+}
+
+// One stored reading, or null when it cannot be placed in time or read.
+// A missing state or power stays missing (null): never OFF, never 0 W.
+function readApplianceRecord(item, name) {
+    if (!isPlainObject(item) || !isCount(item.appliance_reading_id) || !isCount(item.reading_id)
+        || !isStoredTime(item.received_at) || !isKnownSource(item.source) || item.appliance_name !== name
+        || !(item.sequence === undefined || isOptional(item.sequence, isCount))) {
+        return null;
+    }
+    const state = item.state === undefined ? null : item.state;
+    const power = item.power_w === undefined ? null : item.power_w;
+    if (state !== null && !APPLIANCE_STATES.includes(state)) return null;
+    if (power !== null && !(isFiniteNumber(power) && power >= 0)) return null;
+    return {
+        id: item.appliance_reading_id,
+        readingId: item.reading_id,
+        time: Date.parse(item.received_at),
+        state,
+        power,
+        source: item.source
+    };
+}
+
+function buildApplianceView(body, name) {
+    const end = Date.parse(body.filters.end_time);
+    const seen = new Set();
+    const records = [];
+    let unreadable = 0;
+    let repeated = 0;
+    body.items.forEach(item => {
+        const record = readApplianceRecord(item, name);
+        if (!record) {
+            unreadable += 1;
+        } else if (seen.has(record.id)) {
+            repeated += 1;       // the same reading twice: kept once
+        } else {
+            seen.add(record.id);
+            records.push(record);
+        }
+    });
+    // Oldest first. Equal times keep the backend's order (reading id), so
+    // the newest reading is the one the backend lists first.
+    records.sort((a, b) => a.time - b.time || a.readingId - b.readingId);
+    return {
+        end,
+        records,
+        latest: records.length > 0 ? records[records.length - 1] : null,
+        newestUnreadable: body.items.length > 0 && readApplianceRecord(body.items[0], name) === null,
+        unreadable,
+        repeated,
+        returned: body.pagination.returned,
+        total: body.pagination.total,
+        hasMore: body.pagination.has_more
+    };
+}
+
+// ---------- Requests ----------
+
+function appliancesViewActive() {
+    const view = document.getElementById("appliancesView");
+    return Boolean(view) && !view.hidden;
+}
+
+// Only the device, the appliance and a page size are sent (no time filter:
+// the backend answers up to the time of the request). The energy summary
+// uses its own default period, the 24 hours before the request.
+async function loadDeviceAppliances(deviceId, signal) {
+    const requests = {
+        Fan: ["/api/v1/history/appliances", { device_id: deviceId, appliance_name: "Fan", limit: APPLIANCE_HISTORY_LIMIT }, validateApplianceHistory("Fan")],
+        LED: ["/api/v1/history/appliances", { device_id: deviceId, appliance_name: "LED", limit: APPLIANCE_HISTORY_LIMIT }, validateApplianceHistory("LED")],
+        energy: ["/api/v1/energy/summary", { device_id: deviceId }, validateEnergySummary]
+    };
+    const names = Object.keys(requests);
+    const settled = await Promise.allSettled(names.map(async name => {
+        const [path, params, validate] = requests[name];
+        const body = await fetchEnergyApi(path, params, signal);
+        if (!validate(body, deviceId)) throw new EnergyRequestError("malformed");
+        return body;
+    }));
+    const data = {};
+    const failures = [];
+    settled.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+            data[names[index]] = result.value;
+        } else if (isAbortError(result.reason)) {
+            throw result.reason;
+        } else {
+            failures.push({ name: names[index], error: result.reason });
+        }
+    });
+    return { data, failures };
+}
+
+function describeAppliancesFailures(failures, deviceId) {
+    const kinds = new Set(failures.map(failure => failure.error.kind));
+    if (failures.length === Object.keys(APPLIANCE_PART_LABELS).length && kinds.size === 1) {
+        return describeOccupancyError(failures[0].error, deviceId);
+    }
+    const parts = failures.map(failure => `${APPLIANCE_PART_LABELS[failure.name]} (${shortEnergyError(failure.error)})`);
+    return `Could not load ${parts.join("; ")}. Use Refresh to try again.`;
+}
+
+// ---------- Formatting ----------
+
+// Never rounds a positive power down to 0 W.
+function formatAppliancePower(watts) {
+    return formatSmall(watts, 1);
+}
+
+function describeApplianceSource(source) {
+    return OCCUPANCY_SOURCES[source];
+}
+
+// ---------- Status, controls and the appliance cards ----------
+
+function setAppliancesStatus(state, message) {
+    document.getElementById("appliancesStatus").dataset.state = state;
+    document.getElementById("appliancesFreshness").textContent = message;
+}
+
+// sources: the latest readings' sources; undefined: nothing loaded.
+function setAppliancesSource(sources) {
+    const chip = document.getElementById("appliancesSource");
+    if (sources === undefined) {
+        chip.className = "chip chip--muted";
+        chip.textContent = "Source: not loaded";
+        return;
+    }
+    const distinct = [...new Set(sources)];
+    if (distinct.length === 0) {
+        chip.className = "chip chip--muted";
+        chip.textContent = "Source: no readings";
+        return;
+    }
+    const source = distinct.length === 1 ? distinct[0] : "mixed";
+    chip.className = source === "esp32" ? "chip chip--accent" : "chip chip--demo";
+    chip.textContent = `Source: ${ENERGY_SOURCE_LABELS[source]}`;
+}
+
+function renderLastAppliancesUpdate() {
+    const element = document.getElementById("appliancesLastUpdate");
+    const current = applianceModule.lastSuccessAt
+        && applianceModule.loadedDeviceId === energyAnalytics.selectedDeviceId;
+    element.hidden = !current;
+    element.textContent = current
+        ? `Last successful update: ${formatClock(applianceModule.lastSuccessAt)} (time this page received the data)`
+        : "";
+}
+
+function updateAppliancesControls() {
+    setButtonBusy(document.getElementById("appliancesRefresh"), Boolean(applianceModule.request), "Loading...");
+    updateDeviceSelect();
+}
+
+function currentApplianceHistory(name) {
+    const shown = applianceModule.history[name];
+    return shown && shown.deviceId === energyAnalytics.selectedDeviceId ? shown : null;
+}
+
+function currentApplianceEnergy() {
+    const shown = applianceModule.energy;
+    return shown && shown.deviceId === energyAnalytics.selectedDeviceId ? shown : null;
+}
+
+function appliancesLoading() {
+    return Boolean(applianceModule.request) && applianceModule.request.kind === "appliances";
+}
+
+function setApplianceFacts(key, facts) {
+    ["Time", "Age", "Source"].forEach(part => {
+        const value = facts[part.toLowerCase()];
+        const element = document.getElementById(`ap${key}${part}`);
+        if (value instanceof Node) element.replaceChildren(value);
+        else if (Array.isArray(value)) element.replaceChildren(...value);
+        else element.textContent = value;
+    });
+}
+
+function setApplianceCardEmpty(name, state, note) {
+    const key = APPLIANCE_KEYS[name];
+    const card = document.getElementById(`ap${key}Card`);
+    card.dataset.state = state;
+    delete card.dataset.outdated;
+    const pill = document.getElementById(`ap${key}State`);
+    pill.dataset.state = "none";
+    pill.textContent = DASH_TEXT;
+    pill.removeAttribute("aria-label");
+    document.getElementById(`ap${key}Power`).textContent = DASH_TEXT;
+    document.getElementById(`ap${key}Note`).textContent = note;
+    setApplianceFacts(key, { time: DASH_TEXT, age: DASH_TEXT, source: DASH_TEXT });
+}
+
+function renderApplianceCard(name) {
+    const key = APPLIANCE_KEYS[name];
+    const selected = energyAnalytics.selectedDeviceId;
+    const current = currentApplianceHistory(name);
+    renderApplianceEnergy(name);
+    if (!current) {
+        const failure = applianceModule.historyError[name];
+        if (appliancesLoading()) {
+            setApplianceCardEmpty(name, "loading", "Loading...");
+        } else if (failure && failure.deviceId === selected) {
+            setApplianceCardEmpty(name, "error", `Not available: ${failure.message}`);
+        } else {
+            setApplianceCardEmpty(name, "empty", APPLIANCE_PLACEHOLDERS.note);
+        }
+        return;
+    }
+
+    const view = current.view;
+    const latest = view.latest;
+    if (!latest) {
+        setApplianceCardEmpty(name, "empty", view.total === 0
+            ? `No ${name} readings are stored for this device.`
+            : `The stored ${name} readings could not be read.`);
+        return;
+    }
+
+    const card = document.getElementById(`ap${key}Card`);
+    const recent = isRecent(latest.time, view.end);
+    const age = formatRecordAge(recordAgeSeconds(latest.time, view.end));
+    card.dataset.state = recent ? "ready" : "stale";
+    if (current.outdated) card.dataset.outdated = "true";
+    else delete card.dataset.outdated;
+
+    const pill = document.getElementById(`ap${key}State`);
+    pill.dataset.state = latest.state === null ? "unknown" : latest.state.toLowerCase();
+    pill.textContent = latest.state === null ? "State not recorded" : latest.state;
+    pill.setAttribute("aria-label", latest.state === null
+        ? `${name} state not recorded`
+        : `${name} recorded ${latest.state}`);
+    document.getElementById(`ap${key}Power`).textContent =
+        latest.power === null ? DASH_TEXT : formatAppliancePower(latest.power);
+
+    const notes = [];
+    if (current.outdated) {
+        notes.push(`Out of date: received at ${formatClock(current.receivedAt)} and could not be refreshed.`);
+    }
+    notes.push(recent
+        ? `Latest recorded reading, ${age} before the request.`
+        : `Recorded ${age} before the request: not necessarily the ${name}'s state now.`);
+    if (latest.power === null) notes.push("Power was not recorded in this reading.");
+    if (latest.state === null) notes.push("The on/off state was not recorded in this reading.");
+    if (latest.state === "OFF" && latest.power !== null && latest.power > 0) {
+        notes.push(`Recorded OFF with ${formatAppliancePower(latest.power)} W; both values are shown as stored.`);
+    }
+    if (latest.state === "ON" && latest.power === 0) {
+        notes.push("Recorded ON with 0 W; both values are shown as stored.");
+    }
+    if (view.newestUnreadable) notes.push("The newest stored reading was incomplete; this is the newest complete one.");
+    document.getElementById(`ap${key}Note`).textContent = notes.join(" ");
+
+    const source = describeApplianceSource(latest.source);
+    setApplianceFacts(key, {
+        time: formatRecordTime(latest.time),
+        age: [freshnessBadge(recent), ` ${age} before the request`],
+        source: [makeElement("span", "ap-source-name", source.name), makeElement("span", "ap-source-note", source.note)]
+    });
+}
+
+// The card's "Energy, last 24 h" line: the backend's energy summary,
+// calculated from the stored power readings (no forecast).
+function renderApplianceEnergy(name) {
+    const element = document.getElementById(`ap${APPLIANCE_KEYS[name]}Energy`);
+    const current = currentApplianceEnergy();
+    if (!current) {
+        const failure = applianceModule.energyError;
+        if (appliancesLoading()) element.textContent = "Loading...";
+        else if (failure && failure.deviceId === energyAnalytics.selectedDeviceId) element.textContent = "Not available";
+        else element.textContent = DASH_TEXT;
+        return;
+    }
+    const appliance = current.body.appliances[name];
+    if (appliance.readings_in_period === 0 || appliance.coverage_percent === null || appliance.measured_seconds === 0) {
+        element.textContent = "No readings in the last 24 h";
+        return;
+    }
+    const sources = Object.keys(appliance.energy_wh_by_source);
+    const label = appliance.source_label === "mixed" || sources.length > 1
+        ? "mixed sources"
+        : ENERGY_SOURCE_LABELS[appliance.source_label || sources[0]] || "stored";
+    const parts = [
+        `${formatSmall(appliance.energy_wh, 1)} Wh`,
+        `${formatCoverage(appliance.coverage_percent)} % of the period measured`,
+        `from ${label} readings`
+    ];
+    element.textContent = parts.join(" · ") + (current.outdated ? " (out of date)" : "");
+}
+
+function renderAppliancesOutdated() {
+    const outdated = [];
+    APPLIANCE_NAMES.forEach(name => {
+        const shown = currentApplianceHistory(name);
+        if (shown && shown.outdated) outdated.push(`${name} readings`);
+    });
+    const energy = currentApplianceEnergy();
+    if (energy && energy.outdated) outdated.push("24-hour energy");
+    const element = document.getElementById("appliancesOutdated");
+    element.hidden = outdated.length === 0;
+    element.textContent = outdated.length === 0 ? ""
+        : `Out of date: ${outdated.join(", ")} could not be refreshed; the values shown are from an earlier update.`;
+}
+
+// ---------- History charts ----------
+//
+// Both charts share one time axis. Each reading is drawn from its own time
+// until the next reading, for at most APPLIANCE_HOLD_MS; time without a
+// reading is "no record" (hatched). Readings at the same time: the later
+// one (by reading id) holds, the earlier one has no width but keeps its
+// dot. Nothing is interpolated, smoothed or averaged.
+
+// Power axis top: a round number at or above the largest power shown.
+function niceWatts(max) {
+    if (!(max > 0)) return 1;
+    const target = max * 1.1;
+    const power = 10 ** Math.floor(Math.log10(target));
+    const step = [1, 2, 2.5, 5, 10].find(m => m * power >= target);
+    return step * power;
+}
+
+// Stretches of one state and source without a gap, and the gaps.
+function applianceStretches(segments, start, end) {
+    const stretches = [];
+    let cursor = start;
+    segments.forEach(segment => {
+        if (segment.to <= segment.from) return;
+        if (segment.from > cursor) stretches.push({ kind: "none", from: cursor, to: segment.from });
+        const last = stretches[stretches.length - 1];
+        const kind = segment.record.state === null ? "unknown" : segment.record.state;
+        if (last && last.kind === kind && last.source === segment.record.source && last.to === segment.from) {
+            last.to = segment.to;
+        } else {
+            stretches.push({ kind, source: segment.record.source, from: segment.from, to: segment.to });
+        }
+        cursor = Math.max(cursor, segment.to);
+    });
+    if (end > cursor) stretches.push({ kind: "none", from: cursor, to: end });
+    return stretches;
+}
+
+function describeApplianceRecords(name, records, gaps) {
+    const on = records.filter(record => record.state === "ON").length;
+    const off = records.filter(record => record.state === "OFF").length;
+    const unknown = records.length - on - off;
+    const powers = records.map(record => record.power).filter(power => power !== null);
+    const parts = [`${records.length} recorded ${records.length === 1 ? "reading" : "readings"}: ${on} ON and ${off} OFF`];
+    if (unknown > 0) parts.push(`${unknown} without a recorded state`);
+    if (powers.length > 0) {
+        parts.push(`power from ${formatAppliancePower(Math.min(...powers))} to ${formatAppliancePower(Math.max(...powers))} W`);
+    }
+    if (powers.length < records.length) parts.push(`${records.length - powers.length} without a recorded power`);
+    parts.push(`${gaps} ${gaps === 1 ? "stretch has" : "stretches have"} no record`);
+    return `${name}: ${parts.join("; ")}.`;
+}
+
+function drawApplianceChart(name, records, start, end) {
+    const key = APPLIANCE_KEYS[name];
+    const canvas = document.getElementById(`ap${key}Chart`);
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return null; // hidden view: drawn when shown
+
+    const segments = occupancySegments(records, end);
+    const stretches = applianceStretches(segments, start, end);
+    const gaps = stretches.filter(stretch => stretch.kind === "none").length;
+    const powers = records.map(record => record.power).filter(power => power !== null);
+    const top = niceWatts(powers.length > 0 ? Math.max(...powers) : 0);
+
+    const pad = { left: 54, right: 12, top: 12, bottom: 48 };
+    const innerWidth = Math.max(width - pad.left - pad.right, 10);
+    const innerHeight = Math.max(height - pad.top - pad.bottom, 10);
+    const base = pad.top + innerHeight;
+    const bandY = base + 8;
+    const x = ms => pad.left + ((ms - start) / (end - start)) * innerWidth;
+    const y = watts => base - (watts / top) * innerHeight;
+
+    const svgId = `ap${key}Svg`;
+    const svg = svgElement("svg", {
+        id: svgId, class: `ap-svg ap-svg--${key.toLowerCase()}`, width, height, viewBox: `0 0 ${width} ${height}`,
+        role: "img", "aria-labelledby": `${svgId}Title`, "aria-describedby": `${svgId}Desc`
+    });
+    svg.append(
+        svgElement("title", { id: `${svgId}Title` },
+            `${name}: recorded power and on/off state, ${formatStoredTime(new Date(start).toISOString())} to ${formatStoredTime(new Date(end).toISOString())}`),
+        svgElement("desc", { id: `${svgId}Desc` }, `${describeApplianceRecords(name, records, gaps)} `
+            + "The line is the recorded power; the band below shows each recorded state.")
+    );
+    const defs = svgElement("defs", {});
+    const pattern = svgElement("pattern", {
+        id: `ap${key}Hatch`, width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)"
+    });
+    pattern.appendChild(svgElement("line", { class: "trend-hatch-line", x1: 0, y1: 0, x2: 0, y2: 6 }));
+    defs.appendChild(pattern);
+    svg.appendChild(defs);
+
+    // Power axis
+    [0, top / 2, top].forEach(tick => {
+        svg.appendChild(svgElement("line", { class: "chart-grid", x1: pad.left, x2: pad.left + innerWidth, y1: y(tick), y2: y(tick) }));
+        svg.appendChild(svgElement("text", { x: pad.left - 8, y: y(tick) + 4, "text-anchor": "end" }, `${formatNumber(tick, tick < 10 && tick % 1 ? 1 : 0)} W`));
+    });
+    svg.appendChild(svgElement("line", { class: "ap-axis", x1: pad.left, x2: pad.left + innerWidth, y1: base, y2: base }));
+
+    // State band: hatched where there is no reading.
+    svg.appendChild(svgElement("text", { class: "ap-row-label", x: pad.left - 8, y: bandY + 9, "text-anchor": "end" }, "State"));
+    const band = svgElement("g", { class: "ap-band" });
+    band.appendChild(svgElement("rect", { class: "ap-band--none", fill: `url(#ap${key}Hatch)`, x: pad.left, y: bandY, width: innerWidth, height: 12, rx: 2 }));
+    segments.forEach(segment => {
+        if (segment.to <= segment.from) return;
+        const state = segment.record.state === null ? "unknown" : segment.record.state.toLowerCase();
+        band.appendChild(svgElement("rect", {
+            class: `ap-band--${state}`, "data-source": segment.record.source,
+            x: x(segment.from), y: bandY, width: Math.max(x(segment.to) - x(segment.from), 1), height: 12
+        }));
+    });
+    svg.appendChild(band);
+
+    // Power: each reading's value held until the next (at most
+    // APPLIANCE_HOLD_MS); broken where there is no reading or no value.
+    // A 0 W reading is drawn on the axis; a missing one is not drawn.
+    let path = "";
+    let pen = null;
+    segments.forEach(segment => {
+        const power = segment.record.power;
+        if (power === null) {
+            pen = null;
+            return;
+        }
+        const x0 = x(segment.from);
+        const x1 = Math.max(x(segment.to), x0 + 1);
+        const py = y(power);
+        path += pen !== null && pen === segment.from ? ` V${py.toFixed(1)}` : ` M${x0.toFixed(1)} ${py.toFixed(1)}`;
+        path += ` H${x1.toFixed(1)}`;
+        pen = segment.to;
+    });
+    if (path) svg.appendChild(svgElement("path", { class: `ap-line ap-line--${key.toLowerCase()}`, d: path.trim() }));
+    if (records.length <= APPLIANCE_POINTS_UP_TO) {
+        records.filter(record => record.power !== null).forEach(record => {
+            svg.appendChild(svgElement("circle", {
+                class: `ap-point ap-point--${key.toLowerCase()}`, cx: x(record.time), cy: y(record.power), r: 2.5
+            }));
+        });
+    }
+
+    occupancyTimeLabels(start, end, innerWidth).forEach(label => {
+        const lx = x(label.at);
+        const anchor = lx < pad.left + 18 ? "start" : (lx > pad.left + innerWidth - 18 ? "end" : "middle");
+        svg.appendChild(svgElement("line", { class: "ap-tick", x1: lx, x2: lx, y1: bandY + 12, y2: bandY + 16 }));
+        svg.appendChild(svgElement("text", { x: lx, y: bandY + 30, "text-anchor": anchor }, label.text));
+    });
+
+    const old = document.getElementById(svgId);
+    if (old) old.remove();
+    document.getElementById(`ap${key}Empty`).hidden = true;
+    canvas.appendChild(svg);
+
+    const on = records.filter(record => record.state === "ON").length;
+    const off = records.filter(record => record.state === "OFF").length;
+    document.getElementById(`ap${key}ChartSummary`).textContent =
+        `${records.length} ${records.length === 1 ? "reading" : "readings"} · ${on} ON · ${off} OFF`
+        + (powers.length > 0 ? ` · ${formatAppliancePower(Math.min(...powers))}–${formatAppliancePower(Math.max(...powers))} W` : "");
+    return { segments, stretches, top };
+}
+
+function setApplianceChartEmpty(name, title, text) {
+    const key = APPLIANCE_KEYS[name];
+    const old = document.getElementById(`ap${key}Svg`);
+    if (old) old.remove();
+    document.getElementById(`ap${key}Empty`).hidden = false;
+    document.getElementById(`ap${key}EmptyTitle`).textContent = title;
+    document.getElementById(`ap${key}EmptyText`).textContent = text;
+    document.getElementById(`ap${key}ChartSummary`).textContent = "";
+}
+
+// Why a chart has nothing to draw, or null when it has readings to draw.
+function applianceChartEmptyReason(name, shown, inWindow) {
+    const selected = energyAnalytics.selectedDeviceId;
+    if (!shown) {
+        const failure = applianceModule.historyError[name];
+        if (appliancesLoading()) return ["Loading...", `Requesting the newest stored ${name} readings for ${selected}.`];
+        if (failure && failure.deviceId === selected) return [`${name} history not available`, failure.message];
+        return [APPLIANCE_PLACEHOLDERS[`${name}Title`], APPLIANCE_PLACEHOLDERS[`${name}Text`]];
+    }
+    const view = shown.view;
+    if (view.total === 0) return [`No ${name} readings stored`, `No ${name} readings are stored for ${selected}.`];
+    if (view.records.length === 0) {
+        return ["The stored readings could not be read", "Every reading in the response was incomplete, so nothing is drawn."];
+    }
+    if (inWindow.length === 0) {
+        return [`No ${name} readings in the last 24 hours`,
+            `The latest stored ${name} reading is from ${formatRecordTime(view.latest.time)} `
+            + `(${formatRecordAge(recordAgeSeconds(view.latest.time, view.end))} before the request). `
+            + "Nothing is drawn for time without readings."];
+    }
+    return null;
+}
+
+function describeApplianceHistory(name, shown, inWindow) {
+    const view = shown.view;
+    const older = view.records.length - inWindow.length;
+    const counts = {};
+    inWindow.forEach(record => { counts[record.source] = (counts[record.source] || 0) + 1; });
+    const sources = Object.keys(counts).sort()
+        .map(source => `${describeApplianceSource(source).name} (${formatNumber(counts[source], 0)})`).join(", ");
+    const parts = [];
+    if (inWindow.length > 0) {
+        parts.push(`${name}: ${formatNumber(inWindow.length, 0)} ${inWindow.length === 1 ? "reading" : "readings"} from `
+            + `${formatRecordTime(inWindow[0].time)} to ${formatRecordTime(inWindow[inWindow.length - 1].time)}; source: ${sources}.`);
+    } else {
+        parts.push(`${name}: no readings in the last 24 hours.`);
+    }
+    if (view.hasMore) {
+        parts.push(`The backend returned the newest ${formatNumber(view.returned, 0)} of ${formatNumber(view.total, 0)} stored; older ones are not shown.`);
+    }
+    if (older > 0) parts.push(`${older} returned ${older === 1 ? "reading is" : "readings are"} older than 24 hours and not drawn.`);
+    if (view.unreadable > 0) {
+        parts.push(`${view.unreadable} ${view.unreadable === 1 ? "reading was" : "readings were"} incomplete and ${view.unreadable === 1 ? "is" : "are"} not shown.`);
+    }
+    if (view.repeated > 0) parts.push(`${view.repeated} repeated ${view.repeated === 1 ? "reading was" : "readings were"} counted once.`);
+    return parts.join(" ");
+}
+
+function renderAppliancesHistory() {
+    const section = document.getElementById("appliancesHistory");
+    const outdatedElement = document.getElementById("appliancesHistoryOutdated");
+    const shown = {};
+    const inWindow = {};
+    APPLIANCE_NAMES.forEach(name => {
+        shown[name] = currentApplianceHistory(name);
+        inWindow[name] = shown[name]
+            ? shown[name].view.records.filter(record => record.time >= shown[name].view.end - APPLIANCE_WINDOW_MS
+                && record.time <= shown[name].view.end)
+            : [];
+    });
+    const outdated = APPLIANCE_NAMES.filter(name => shown[name] && shown[name].outdated);
+    outdatedElement.hidden = outdated.length === 0;
+    outdatedElement.textContent = outdated.length === 0 ? ""
+        : `Out of date: the ${outdated.join(" and ")} history could not be refreshed; it was received at `
+            + `${[...new Set(outdated.map(name => formatClock(shown[name].receivedAt)))].join(" and ")}.`;
+    if (outdated.length > 0) section.dataset.outdated = "true";
+    else delete section.dataset.outdated;
+
+    // One time axis for both: up to 24 hours before the later answer.
+    const loaded = APPLIANCE_NAMES.filter(name => shown[name]);
+    const end = loaded.length > 0 ? Math.max(...loaded.map(name => shown[name].view.end)) : null;
+    const times = APPLIANCE_NAMES.flatMap(name => inWindow[name].map(record => record.time));
+    const start = end === null || times.length === 0 ? null
+        : Math.min(Math.max(end - APPLIANCE_WINDOW_MS, Math.min(...times)), end - APPLIANCE_MIN_SPAN_MS);
+
+    const drawn = { start, end, segments: {}, stretches: {} };
+    let anyDrawn = false;
+    let hidden = false;
+    APPLIANCE_NAMES.forEach(name => {
+        const reason = applianceChartEmptyReason(name, shown[name], inWindow[name]);
+        if (reason) {
+            setApplianceChartEmpty(name, ...reason);
+            return;
+        }
+        const result = drawApplianceChart(name, inWindow[name], start, end);
+        if (!result) {
+            hidden = true;
+            return;
+        }
+        drawn.segments[name] = result.segments;
+        drawn.stretches[name] = result.stretches;
+        anyDrawn = true;
+    });
+    if (hidden) return; // drawn when the view is shown
+    applianceModule.drawn = anyDrawn ? drawn : null;
+
+    const failed = APPLIANCE_NAMES.some(name => !shown[name] && applianceModule.historyError[name]
+        && applianceModule.historyError[name].deviceId === energyAnalytics.selectedDeviceId);
+    if (anyDrawn) section.dataset.state = "ready";
+    else if (appliancesLoading()) section.dataset.state = "loading";
+    else if (failed) section.dataset.state = "error";
+    else section.dataset.state = loaded.length > 0 ? "empty" : "idle";
+    document.getElementById("appliancesLegend").hidden = !anyDrawn;
+    const caption = document.getElementById("appliancesCaption");
+    if (loaded.length === 0) {
+        caption.hidden = true;
+        caption.replaceChildren();
+        return;
+    }
+    const lines = [];
+    if (anyDrawn) {
+        lines.push(`Times in your browser's time zone, ${describeTimeZone(start, end)}. `
+            + `Each reading is drawn until the next one for at most ${APPLIANCE_RECENT_SECONDS} s; longer gaps are `
+            + "shown as no record, never as OFF. Nothing is interpolated or averaged; each chart has its own power scale.");
+    }
+    loaded.forEach(name => lines.push(describeApplianceHistory(name, shown[name], inWindow[name])));
+    lines.push(`History received at ${loaded.map(name => `${formatClock(shown[name].receivedAt)} (${name})`).join(", ")}.`);
+    caption.replaceChildren(...lines.map(text => makeElement("span", "", text)));
+    caption.hidden = false;
+}
+
+function renderAppliancesData() {
+    APPLIANCE_NAMES.forEach(renderApplianceCard);
+    renderAppliancesOutdated();
+    renderAppliancesHistory();
+}
+
+// ---------- Loading ----------
+
+function cancelAppliancesRequest() {
+    const request = applianceModule.request;
+    if (!request) return;
+    applianceModule.request = null;
+    if (request.controller) request.controller.abort();
+}
+
+function clearLoadedAppliances() {
+    applianceModule.loadedDeviceId = null;
+    applianceModule.lastSuccessAt = null;
+    applianceModule.history = { Fan: null, LED: null };
+    applianceModule.historyError = { Fan: null, LED: null };
+    applianceModule.energy = null;
+    applianceModule.energyError = null;
+    applianceModule.drawn = null;
+}
+
+function describeLoadedAppliances(deviceId) {
+    const latest = APPLIANCE_NAMES
+        .map(name => ({ name, shown: currentApplianceHistory(name) }))
+        .filter(item => item.shown && item.shown.view.latest)
+        .map(item => ({ name: item.name, record: item.shown.view.latest, end: item.shown.view.end }));
+    if (latest.length === 0) {
+        return { state: "empty", message: `No Fan or LED readings are stored for ${deviceId}.`, sources: [] };
+    }
+    const sources = latest.map(item => item.record.source);
+    const missing = APPLIANCE_NAMES.filter(name => !latest.some(item => item.name === name));
+    const stale = latest.filter(item => !isRecent(item.record.time, item.end));
+    const describe = item => `${item.name} ${formatRecordTime(item.record.time)} (${formatRecordAge(recordAgeSeconds(item.record.time, item.end))} before the request)`;
+    const missingText = missing.length > 0 ? ` No ${missing.join(" or ")} readings are stored.` : "";
+    if (stale.length > 0) {
+        return {
+            state: "stale",
+            message: `No recent readings for ${stale.map(item => item.name).join(" and ")} on ${deviceId}. `
+                + `Latest: ${latest.map(describe).join("; ")}. These are not necessarily the appliances' states now.${missingText}`,
+            sources
+        };
+    }
+    return {
+        state: "ready",
+        message: `Appliance readings received for ${deviceId}. Latest: ${latest.map(describe).join("; ")}.${missingText}`,
+        sources
+    };
+}
+
+function showAppliancesFailure(message, request, errors) {
+    const selected = energyAnalytics.selectedDeviceId;
+    applianceModule.needsRefresh = true;
+    // Results from an earlier load stay visible, marked as out of date;
+    // without an earlier result, each part says why.
+    let kept = false;
+    APPLIANCE_NAMES.forEach(name => {
+        if (request.received[name]) return;
+        const shown = applianceModule.history[name];
+        if (shown && shown.deviceId === selected) {
+            shown.outdated = true;
+            kept = true;
+        } else if (errors[name] && selected) {
+            applianceModule.historyError[name] = { deviceId: selected, message: describeOccupancyError(errors[name], selected) };
+        }
+    });
+    if (!request.received.energy) {
+        const shown = applianceModule.energy;
+        if (shown && shown.deviceId === selected) {
+            shown.outdated = true;
+            kept = true;
+        } else if (errors.energy && selected) {
+            applianceModule.energyError = { deviceId: selected, message: describeEnergyError(errors.energy, selected) };
+        }
+    }
+    if (kept) setAppliancesStatus("stale", `${message} Values marked out of date are from an earlier update.`);
+    else setAppliancesStatus("error", message);
+    const anyShown = APPLIANCE_NAMES.some(name => currentApplianceHistory(name));
+    setAppliancesSource(anyShown ? describeLoadedAppliances(selected).sources : undefined);
+    if (request.manual) showNotification(`Refresh failed: ${message}`, "error");
+}
+
+// discover: reload the device list first (first visit and Refresh).
+async function loadAppliances(discover, manual = false) {
+    if (!appliancesViewActive()) return;
+    cancelAppliancesRequest();
+
+    const request = {
+        kind: discover ? "devices" : "appliances",
+        manual,
+        received: {},
+        controller: typeof AbortController === "function" ? new AbortController() : null
+    };
+    const signal = request.controller ? request.controller.signal : undefined;
+    applianceModule.request = request;
+    applianceModule.needsRefresh = false;
+    updateAppliancesControls();
+
+    let note = "";
+    try {
+        if (discover) {
+            setAppliancesStatus("loading", "Loading registered devices...");
+            const body = await fetchEnergyApi("/api/v1/devices", { limit: DEVICE_LIST_LIMIT }, signal);
+            if (applianceModule.request !== request) return;
+            const list = validateDeviceList(body);
+            if (!list) throw new EnergyRequestError("malformed");
+            note = applyDeviceList(list);
+            if (!energyAnalytics.selectedDeviceId) {
+                setAppliancesStatus("empty",
+                    "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+                setAppliancesSource(undefined);
+                return;
+            }
+            request.kind = "appliances";
+            updateAppliancesControls();
+        }
+
+        const deviceId = energyAnalytics.selectedDeviceId;
+        setAppliancesStatus("loading", `Loading Fan and LED readings for ${deviceId}...`);
+        renderAppliancesData();
+        const { data, failures } = await loadDeviceAppliances(deviceId, signal);
+        if (applianceModule.request !== request) return;
+
+        // Each part needs only its own response: one failing does not
+        // remove another.
+        const receivedAt = new Date();
+        APPLIANCE_NAMES.forEach(name => {
+            if (!data[name]) return;
+            applianceModule.history[name] = {
+                deviceId, body: data[name], view: buildApplianceView(data[name], name), receivedAt, outdated: false
+            };
+            applianceModule.historyError[name] = null;
+            request.received[name] = true;
+        });
+        if (data.energy) {
+            applianceModule.energy = { deviceId, body: data.energy, receivedAt, outdated: false };
+            applianceModule.energyError = null;
+            request.received.energy = true;
+        }
+        if (failures.length > 0) {
+            const errorOf = name => {
+                const failure = failures.find(item => item.name === name);
+                return failure ? failure.error : null;
+            };
+            showAppliancesFailure(`${note ? `${note} ` : ""}${describeAppliancesFailures(failures, deviceId)}`, request, {
+                Fan: errorOf("Fan"), LED: errorOf("LED"), energy: errorOf("energy")
+            });
+            return;
+        }
+        applianceModule.loadedDeviceId = deviceId;
+        applianceModule.lastSuccessAt = new Date();
+        const loaded = describeLoadedAppliances(deviceId);
+        setAppliancesStatus(loaded.state, `${note ? `${note} ` : ""}${loaded.message}`);
+        setAppliancesSource(loaded.sources);
+        if (manual) showNotification(`Appliance readings refreshed for ${deviceId}.`, "success");
+    } catch (error) {
+        if (applianceModule.request !== request || isAbortError(error)) return;
+        showAppliancesFailure(describeOccupancyError(error, energyAnalytics.selectedDeviceId), request,
+            { Fan: error, LED: error, energy: error });
+    } finally {
+        if (applianceModule.request === request) {
+            applianceModule.request = null;
+            updateAppliancesControls();
+            renderLastAppliancesUpdate();
+            renderAppliancesData();
+        }
+    }
+}
+
+// Runs after every view change (the navigation listener runs first).
+function onAppliancesViewChange() {
+    if (!appliancesViewActive()) {
+        if (applianceModule.request) {
+            // Leaving the view stops its requests; they resume on return.
+            cancelAppliancesRequest();
+            updateAppliancesControls();
+            setAppliancesStatus("idle", "Loading stopped when you left this view. It continues when you return.");
+            renderAppliancesData();
+        }
+        return;
+    }
+    placeDeviceField("appliances");
+    updateAppliancesControls();
+    // Charts received while the view was hidden are drawn now that they have a size.
+    renderAppliancesHistory();
+    if (applianceModule.request || applianceModule.needsRefresh) return;
+    if (!energyAnalytics.devices) {
+        loadAppliances(true);
+    } else if (!energyAnalytics.selectedDeviceId) {
+        setAppliancesStatus("empty",
+            "No devices are registered yet. A device appears here after its first telemetry reading is stored.");
+    } else if (applianceModule.loadedDeviceId !== energyAnalytics.selectedDeviceId) {
+        loadAppliances(false);
+    }
+}
+
+// Called by the shared Device field's handler (onEnergyDeviceChange) after
+// selectDevice() has discarded the old device's results: the old values go
+// at once, and the new device loads now if this view is shown (otherwise
+// when it is next shown).
+function onAppliancesDeviceSelected() {
+    renderLastAppliancesUpdate();
+    setAppliancesSource(undefined);
+    if (!appliancesViewActive()) setAppliancesStatus("idle", APPLIANCE_PLACEHOLDERS.status);
+    renderAppliancesData();
+    loadAppliances(false);
+}
+
+function onAppliancesRefresh() {
+    if (applianceModule.request) return; // one load at a time
+    loadAppliances(true, true);
+}
+
+const APPLIANCE_PLACEHOLDERS = {};
+
+function rememberAppliancePlaceholders() {
+    APPLIANCE_PLACEHOLDERS.status = document.getElementById("appliancesFreshness").textContent.replace(/\s+/g, " ").trim();
+    APPLIANCE_PLACEHOLDERS.note = document.getElementById("apFanNote").textContent;
+    APPLIANCE_NAMES.forEach(name => {
+        const key = APPLIANCE_KEYS[name];
+        APPLIANCE_PLACEHOLDERS[`${name}Title`] = document.getElementById(`ap${key}EmptyTitle`).textContent;
+        APPLIANCE_PLACEHOLDERS[`${name}Text`] = document.getElementById(`ap${key}EmptyText`).textContent;
+    });
+}
+
+function initializeAppliances() {
+    rememberAppliancePlaceholders();
+    window.addEventListener("resize", () => {
+        if (appliancesViewActive()) renderAppliancesHistory();
+    });
+    document.getElementById("appliancesRefresh").addEventListener("click", onAppliancesRefresh);
+    window.addEventListener("hashchange", onAppliancesViewChange);
+    onAppliancesViewChange();
+}
+
+
+// 13. INITIALIZE APPLICATION
 
 document.addEventListener("DOMContentLoaded", function () {
 
@@ -4087,6 +4981,7 @@ document.addEventListener("DOMContentLoaded", function () {
     initializeNavigation();
     initializeEnergyAnalytics();
     initializeOccupancy();
+    initializeAppliances();
     renderOccupancyInputs();
     renderEnergyChart();
 

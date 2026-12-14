@@ -332,8 +332,9 @@ SCENARIOS.occ_navigation_link_enabled = async t => {
     t.ok(link.classList.contains("is-active") && link.getAttribute("aria-current") === "page", "active on #occupancy");
     t.eq(doc.getElementById("pageTitle").textContent, "Occupancy", "page title");
     t.ok(doc.title.startsWith("Occupancy · "), "document title");
+    // Updated in Task 15F-I: Appliances is now enabled; Anomaly Alerts stays unavailable.
     t.eq([...doc.querySelectorAll(".nav-item.is-unavailable")].map(item => item.dataset.module),
-        ["Appliances", "Anomaly Alerts"], "the two unfinished modules stay unavailable");
+        ["Anomaly Alerts"], "the unfinished module stays unavailable");
     await navigate(win, "#energy");
     t.ok(!link.classList.contains("is-active"), "inactive on another view");
 };
